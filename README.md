@@ -10,7 +10,8 @@
 - `crates/ocr-engine`：OCR 协议、段落语义块合并（`merge_text_blocks`）与 Sidecar 客户端
 - `crates/translator-core`：OpenAI 兼容协议流式翻译、原图翻译整图上下文批量翻译、驼峰/下划线拆分
 - `crates/storage`：SQLite 历史库（`capture_history` / `translate_history`）与系统钥匙串 API Key 封装
-- `sidecars/ocr-worker`：独立 OCR 隔离进程（macOS 原生 `Vision.framework`，Windows 预留 ONNX PP-OCRv5 / `Windows.Media.Ocr`）
+- `sidecars/ocr-worker`：独立 OCR 隔离进程（macOS 原生 `Vision.framework`；Windows 内置原生 `Windows.Media.Ocr` 并预留可选 ONNX PP-OCR 模型目录扩展）
+- `.github/workflows/ci.yml` & `release.yml`：GitHub Actions 双端矩阵（`mac-arm64` + `win-x64`），PR 自动编译测试，tag 自动产出 `.dmg`、`-unsigned` Windows 安装包与 `SHA256SUMS.txt`
 - `apps/desktop`：Tauri v2 多窗口前端（主窗 + 原图翻译覆盖视图、`overlay` 预热冻结截屏窗与矢量标注画布、`pin` 置顶贴图窗）
 - 系统托盘/菜单栏常驻（关闭主窗自动隐藏到托盘不退出）与自定义全局快捷键（默认 `Alt+1` 截图标注、`Alt+I` 原图覆盖翻译、`Alt+C` 静默 OCR、`Alt+D` 划词翻译）
 - 截屏内矢量标注画布：矩形（`R`）、箭头（`A`）、文字（`T`）、马赛克（`M`）、5 色色卡、撤销（`Cmd/Ctrl+Z`），复制/贴图时按物理像素 1:1 合成高清 PNG
