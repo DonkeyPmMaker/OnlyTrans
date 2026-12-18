@@ -1,0 +1,10 @@
+[package]
+name = "image-ops"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+image.workspace = true
+rqrr.workspace = true
+serde.workspace = true

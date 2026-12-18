@@ -1,0 +1,14 @@
+[package]
+name = "ocr-worker"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ocr-engine = { path = "../../crates/ocr-engine" }
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"

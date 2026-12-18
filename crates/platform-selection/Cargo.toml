@@ -1,0 +1,9 @@
+[package]
+name = "platform-selection"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+arboard.workspace = true
+serde.workspace = true

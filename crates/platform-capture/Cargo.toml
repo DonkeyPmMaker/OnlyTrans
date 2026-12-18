@@ -1,0 +1,11 @@
+[package]
+name = "platform-capture"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+image.workspace = true
+serde.workspace = true
+xcap.workspace = true
+uuid.workspace = true
