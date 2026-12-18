@@ -38,6 +38,7 @@
   },
   "bundle": {
     "active": true,
-    "targets": "all"
+    "targets": "all",
+    "externalBin": ["binaries/ocr-worker"]
   }
 }

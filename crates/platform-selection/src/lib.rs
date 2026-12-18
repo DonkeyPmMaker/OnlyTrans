@@ -93,7 +93,46 @@ fn trigger_system_copy() -> Result<()> {
 
 #[cfg(target_os = "windows")]
 fn trigger_system_copy() -> Result<()> {
-    // Windows SendInput Ctrl+C will be wired via windows-sys in Win build pass.
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_CONTROL,
+        VK_MENU, VK_SHIFT,
+    };
+
+    fn key_input(vk: u16, key_up: bool) -> INPUT {
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: if key_up { KEYEVENTF_KEYUP } else { 0 },
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        }
+    }
+
+    // Release Alt/Shift in case user triggered selection via Alt+D, then send Ctrl+C.
+    let inputs = [
+        key_input(VK_MENU, true),
+        key_input(VK_SHIFT, true),
+        key_input(VK_CONTROL, false),
+        key_input(b'C' as u16, false),
+        key_input(b'C' as u16, true),
+        key_input(VK_CONTROL, true),
+    ];
+
+    let sent = unsafe {
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            std::mem::size_of::<INPUT>() as i32,
+        )
+    };
+    if sent != inputs.len() as u32 {
+        anyhow::bail!("SendInput Ctrl+C sent {sent}/{} events", inputs.len());
+    }
     Ok(())
 }
 

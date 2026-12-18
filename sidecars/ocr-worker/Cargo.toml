@@ -3,8 +3,14 @@ name = "ocr-worker"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = []
+# Optional high-accuracy ONNX PP-OCRv5 backend hook for Windows/Linux
+onnx = []
+
 [dependencies]
 anyhow.workspace = true
+dirs.workspace = true
 ocr-engine = { path = "../../crates/ocr-engine" }
 serde.workspace = true
 serde_json.workspace = true
@@ -12,3 +18,14 @@ uuid.workspace = true
 
 [target.'cfg(target_os = "macos")'.build-dependencies]
 cc = "1"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.59", features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Globalization",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Storage",
+    "Storage_Streams",
+] }

@@ -3,9 +3,11 @@
   "private": true,
   "version": "0.1.0",
   "scripts": {
-    "dev": "pnpm --filter @onlytrans/desktop tauri dev",
-    "build": "pnpm --filter @onlytrans/desktop tauri build",
+    "stage:ocr": "node scripts/stage-ocr-worker.mjs",
+    "stage:ocr:release": "node scripts/stage-ocr-worker.mjs --release",
+    "dev": "node scripts/stage-ocr-worker.mjs && pnpm --filter @onlytrans/desktop tauri dev",
+    "build": "node scripts/stage-ocr-worker.mjs --release && pnpm --filter @onlytrans/desktop tauri build",
     "typecheck": "pnpm --filter @onlytrans/desktop typecheck",
-    "test:rust": "cargo test --workspace"
+    "test:rust": "node scripts/stage-ocr-worker.mjs && cargo test --workspace"
   }
 }

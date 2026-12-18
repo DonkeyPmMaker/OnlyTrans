@@ -1,4 +1,7 @@
+mod win_ocr;
+
 use ocr_engine::{OcrBlock, WorkerRequest, WorkerResponse};
+#[cfg(target_os = "macos")]
 use serde::Deserialize;
 use std::io::{self, BufRead, Write};
 
@@ -8,6 +11,7 @@ extern "C" {
     fn onlytrans_free_str(ptr: *mut std::ffi::c_char);
 }
 
+#[cfg(target_os = "macos")]
 #[derive(Debug, Deserialize)]
 struct NativeVisionOutput {
     blocks: Option<Vec<OcrBlock>>,
@@ -15,7 +19,7 @@ struct NativeVisionOutput {
 }
 
 #[cfg(target_os = "macos")]
-fn run_ocr(image_path: &str) -> Result<Vec<OcrBlock>, String> {
+fn run_ocr(image_path: &str, _languages: &[String]) -> Result<Vec<OcrBlock>, String> {
     let c_path = std::ffi::CString::new(image_path).map_err(|e| e.to_string())?;
     let raw_ptr = unsafe { onlytrans_vision_ocr(c_path.as_ptr()) };
     if raw_ptr.is_null() {
@@ -37,13 +41,19 @@ fn run_ocr(image_path: &str) -> Result<Vec<OcrBlock>, String> {
     Ok(parsed.blocks.unwrap_or_default())
 }
 
-#[cfg(not(target_os = "macos"))]
-fn run_ocr(_image_path: &str) -> Result<Vec<OcrBlock>, String> {
-    // Windows implementation hook: ONNX PP-OCRv5 (ort) with Windows.Media.Ocr fallback.
-    Err("Windows ONNX OCR backend not yet bundled in Spike 1".into())
+#[cfg(target_os = "windows")]
+fn run_ocr(image_path: &str, languages: &[String]) -> Result<Vec<OcrBlock>, String> {
+    win_ocr::run_windows_ocr(image_path, languages)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn run_ocr(_image_path: &str, _languages: &[String]) -> Result<Vec<OcrBlock>, String> {
+    let _ = win_ocr::detect_onnx_model_dir();
+    Err("OCR backend is currently supported on macOS and Windows".into())
 }
 
 fn main() {
+    let _ = win_ocr::detect_onnx_model_dir();
     let stdin = io::stdin();
     let mut stdout = io::stdout();
 
@@ -68,7 +78,7 @@ fn main() {
             }
         };
 
-        let resp = match run_ocr(&req.image_path) {
+        let resp = match run_ocr(&req.image_path, &req.languages) {
             Ok(blocks) => WorkerResponse {
                 id: req.id,
                 ok: true,
