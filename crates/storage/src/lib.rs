@@ -190,6 +190,24 @@ pub fn persist_settings(settings: &AppSettings) -> Result<()> {
     Ok(())
 }
 
+pub fn default_export_dir() -> Result<std::path::PathBuf> {
+    let base = dirs::picture_dir()
+        .or_else(dirs::desktop_dir)
+        .or_else(dirs::download_dir)
+        .context("unable to resolve OS pictures/desktop directory")?;
+    Ok(base.join("OnlyTrans"))
+}
+
+pub fn save_exported_png(filename: &str, png_bytes: &[u8]) -> Result<std::path::PathBuf> {
+    let dir = default_export_dir()?;
+    std::fs::create_dir_all(&dir)
+        .with_context(|| format!("failed to create export dir {}", dir.display()))?;
+    let path = dir.join(filename);
+    std::fs::write(&path, png_bytes)
+        .with_context(|| format!("failed to write exported PNG to {}", path.display()))?;
+    Ok(path)
+}
+
 pub fn set_secret(provider_id: &str, secret: &str) -> Result<()> {
     let entry = keyring::Entry::new(KEYRING_SERVICE, provider_id)?;
     entry.set_password(secret)?;

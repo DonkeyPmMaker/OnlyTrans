@@ -5,19 +5,21 @@ use base64::Engine as _;
 use image::RgbaImage;
 use image_ops::{crop_rgba, decode_qr_codes, encode_png, sample_block_style, Rect};
 use ocr_engine::{BBox, OcrWorkerClient};
-use platform_capture::{capture_primary_monitor, list_visible_windows, MonitorInfo, WindowInfo};
+use platform_capture::{capture_monitor_at, list_visible_windows, MonitorInfo, WindowInfo};
 use platform_selection::{get_selected_text, write_clipboard_rgba, write_clipboard_text};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use storage::{get_secret, load_settings, persist_settings, set_secret, AppSettings};
+use storage::{
+    get_secret, load_settings, persist_settings, save_exported_png, set_secret, AppSettings,
+};
 use tauri::{
     AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
 use translator_core::{
-    translate_blocks_batch, translate_openai_stream, BatchBlockInput, OpenAiCompatConfig,
-    TranslateRequest,
+    is_local_endpoint, test_openai_connection, translate_blocks_batch, translate_openai_stream,
+    BatchBlockInput, OpenAiCompatConfig, TranslateRequest,
 };
 use uuid::Uuid;
 
@@ -95,6 +97,23 @@ struct SelectionEventPayload {
     auto_translate: bool,
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct CaptureProcessingPayload {
+    action: String,
+    message: String,
+}
+
+fn decode_png_data_url(b64: &str) -> Result<(RgbaImage, Vec<u8>), String> {
+    let raw_b64 = b64.split_once(',').map(|(_, data)| data).unwrap_or(b64);
+    let png_bytes = base64::engine::general_purpose::STANDARD
+        .decode(raw_b64)
+        .map_err(|e| format!("invalid PNG base64: {e}"))?;
+    let rgba = image::load_from_memory(&png_bytes)
+        .map_err(|e| format!("failed to decode PNG: {e}"))?
+        .to_rgba8();
+    Ok((rgba, png_bytes))
+}
+
 fn locate_ocr_worker() -> Option<PathBuf> {
     let exe_name = if cfg!(target_os = "windows") {
         "ocr-worker.exe"
@@ -123,7 +142,11 @@ pub(crate) fn trigger_capture_with_mode(
     mode: &str,
 ) -> Result<CaptureSessionPayload, String> {
     let state = app.state::<Arc<AppState>>();
-    let frame = capture_primary_monitor().map_err(|e| e.to_string())?;
+    let cursor_pos = app
+        .cursor_position()
+        .ok()
+        .map(|p| (p.x.round() as i32, p.y.round() as i32));
+    let frame = capture_monitor_at(cursor_pos).map_err(|e| e.to_string())?;
     let windows = list_visible_windows().unwrap_or_default();
     let img_w = frame.image.width();
     let img_h = frame.image.height();
@@ -315,6 +338,26 @@ async fn capture_commit(
             })
         }
         "ocr" | "translate" | "image_translate" => {
+            if req.action == "image_translate" || req.action == "translate" {
+                let msg = if req.action == "image_translate" {
+                    "正在识别选区文字并批量翻译原图..."
+                } else {
+                    "正在识别选区文字..."
+                };
+                let _ = app.emit(
+                    "capture://processing",
+                    CaptureProcessingPayload {
+                        action: req.action.clone(),
+                        message: msg.into(),
+                    },
+                );
+                if let Some(main_win) = app.get_webview_window("main") {
+                    let _ = main_win.show();
+                    let _ = main_win.unminimize();
+                    let _ = main_win.set_focus();
+                }
+            }
+
             let tmp_path = std::env::temp_dir().join(format!("onlytrans_{image_id}.png"));
             std::fs::write(&tmp_path, &png).map_err(|e| e.to_string())?;
 
@@ -333,7 +376,13 @@ async fn capture_commit(
                     .map_err(|e| e.to_string())
             };
             let _ = std::fs::remove_file(&tmp_path);
-            let ocr_result = ocr_result?;
+            let ocr_result = match ocr_result {
+                Ok(res) => res,
+                Err(e) => {
+                    let _ = app.emit("capture://error", &e);
+                    return Err(e);
+                }
+            };
 
             if req.action == "ocr" {
                 let _ = write_clipboard_text(&ocr_result.full_text);
@@ -383,7 +432,12 @@ async fn capture_commit(
             let mut translated_map: HashMap<String, String> = HashMap::new();
             let mut note = None;
 
-            if api_key.trim().is_empty() {
+            if ocr_result.merged_blocks.is_empty() {
+                note = Some(
+                    "未在选区内识别到文字（若在 Windows 上识别外文失败，请检查系统是否安装对应 OCR 语言包）"
+                        .into(),
+                );
+            } else if api_key.trim().is_empty() && !is_local_endpoint(&settings.openai_base_url) {
                 note = Some(
                     "未配置 API Key：当前展示 OCR 块与背景采样预览，配置后将自动覆盖译文".into(),
                 );
@@ -470,8 +524,8 @@ async fn translate_text(
     let task_id = Uuid::new_v4().to_string();
     let settings = state.settings.lock().map_err(|e| e.to_string())?.clone();
     let api_key = get_secret("openai_compat").ok().flatten().unwrap_or_default();
-    if api_key.trim().is_empty() {
-        return Err("请先在设置中配置 OpenAI 兼容 API Key".into());
+    if api_key.trim().is_empty() && !is_local_endpoint(&settings.openai_base_url) {
+        return Err("请先在设置中配置 OpenAI 兼容 API Key（本地 Ollama 除外）".into());
     }
 
     let cfg = OpenAiCompatConfig {
@@ -553,6 +607,86 @@ fn has_api_key(provider_id: String) -> Result<bool, String> {
         .unwrap_or(false))
 }
 
+#[tauri::command]
+fn copy_png_base64(png_base64: String) -> Result<(), String> {
+    let (rgba, _) = decode_png_data_url(&png_base64)?;
+    write_clipboard_rgba(rgba.width() as usize, rgba.height() as usize, rgba.as_raw())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn pin_png_base64(
+    app: AppHandle,
+    state: tauri::State<'_, Arc<AppState>>,
+    png_base64: String,
+) -> Result<String, String> {
+    let (rgba, png) = decode_png_data_url(&png_base64)?;
+    let image_id = Uuid::new_v4().to_string();
+    let w = (rgba.width() as f64 / 1.5).clamp(200.0, 1080.0);
+    let h = (rgba.height() as f64 / 1.5).clamp(140.0, 800.0);
+
+    {
+        let mut map = state.frames.lock().map_err(|e| e.to_string())?;
+        if map.len() > 16 {
+            map.clear();
+        }
+        map.insert(image_id.clone(), CachedImage { rgba, png });
+    }
+
+    let label = format!("pin-{}", &image_id[..8]);
+    let url = format!("index.html?window=pin&imageId={image_id}");
+    WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(url.into()))
+        .title("OnlyTrans Pin")
+        .inner_size(w, h)
+        .decorations(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    Ok(image_id)
+}
+
+#[tauri::command]
+fn save_png_base64(png_base64: String) -> Result<String, String> {
+    let (_, png) = decode_png_data_url(&png_base64)?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let filename = format!("onlytrans-translated-{ts}.png");
+    let path = save_exported_png(&filename, &png).map_err(|e| e.to_string())?;
+    Ok(path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+async fn test_translation_connection(
+    base_url: String,
+    model: String,
+    target_lang: String,
+    api_key_override: Option<String>,
+) -> Result<String, String> {
+    let api_key = match api_key_override.as_deref().map(str::trim) {
+        Some(k) if !k.is_empty() => k.to_string(),
+        _ => get_secret("openai_compat").ok().flatten().unwrap_or_default(),
+    };
+    if api_key.trim().is_empty() && !is_local_endpoint(&base_url) {
+        return Err("请先输入或保存 API Key 再测试连接（本地 Ollama 除外）".into());
+    }
+    let cfg = OpenAiCompatConfig {
+        provider_id: "openai_compat".into(),
+        base_url,
+        api_key,
+        model,
+    };
+    let start = std::time::Instant::now();
+    let sample = test_openai_connection(&cfg, &target_lang)
+        .await
+        .map_err(|e| e.to_string())?;
+    let ms = start.elapsed().as_millis();
+    Ok(format!("连接成功（{ms}ms）· Hello → {sample}"))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let shared_state = Arc::new(AppState::new());
@@ -614,6 +748,10 @@ pub fn run() {
             save_settings,
             set_api_key,
             has_api_key,
+            copy_png_base64,
+            pin_png_base64,
+            save_png_base64,
+            test_translation_connection,
         ])
         .run(tauri::generate_context!())
         .expect("error while running OnlyTrans");

@@ -11,6 +11,15 @@ import {
 
 const COLORS = ["#ef4444", "#f59e0b", "#22c55e", "#3b82f6", "#ffffff"];
 
+type ResizeHandle = "nw" | "n" | "ne" | "e" | "se" | "s" | "sw" | "w";
+
+type SelectionInteraction =
+  | { kind: "create"; startX: number; startY: number }
+  | { kind: "move"; startX: number; startY: number; orig: LogicalRect }
+  | { kind: "resize"; handle: ResizeHandle; startX: number; startY: number; orig: LogicalRect };
+
+const HANDLES: ResizeHandle[] = ["nw", "n", "ne", "e", "se", "s", "sw", "w"];
+
 interface TextDraft {
   x: number;
   y: number;
@@ -19,7 +28,7 @@ interface TextDraft {
 
 export function OverlayWindow() {
   const [session, setSession] = useState<CaptureSessionPayload | null>(null);
-  const [dragStart, setDragStart] = useState<{ x: number; y: number } | null>(null);
+  const [interaction, setInteraction] = useState<SelectionInteraction | null>(null);
   const [rect, setRect] = useState<LogicalRect | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -36,7 +45,7 @@ export function OverlayWindow() {
   useEffect(() => {
     const unlistenPromise = listen<CaptureSessionPayload>("capture://ready", (ev) => {
       setSession(ev.payload);
-      setDragStart(null);
+      setInteraction(null);
       setRect(null);
       setTool("none");
       setShapes([]);
@@ -67,7 +76,7 @@ export function OverlayWindow() {
       } else if (e.key === "Enter" && rect && rect.w > 4 && rect.h > 4) {
         e.preventDefault();
         void commit("copy", rect);
-      } else if (rect && !dragStart) {
+      } else if (rect && !interaction) {
         const k = e.key.toLowerCase();
         if (k === "r") setTool((t) => (t === "rect" ? "none" : "rect"));
         else if (k === "a") setTool((t) => (t === "arrow" ? "none" : "arrow"));
@@ -118,6 +127,18 @@ export function OverlayWindow() {
     setTextDraft(null);
   };
 
+  const startResize = (handle: ResizeHandle, e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (busy || !rect) return;
+    setInteraction({
+      kind: "resize",
+      handle,
+      startX: e.clientX,
+      startY: e.clientY,
+      orig: { ...rect },
+    });
+  };
+
   const handleRootMouseDown = (e: React.MouseEvent) => {
     if (busy || (e.target as HTMLElement).closest(".overlay-toolbar")) return;
     if (textDraft) {
@@ -125,15 +146,17 @@ export function OverlayWindow() {
       return;
     }
 
-    // If an annotation tool is active and click is inside the selection rect, start drawing
-    if (
-      tool !== "none" &&
-      rect &&
+    const insideRect =
+      rect !== null &&
+      rect.w > 4 &&
+      rect.h > 4 &&
       e.clientX >= rect.x &&
       e.clientX <= rect.x + rect.w &&
       e.clientY >= rect.y &&
-      e.clientY <= rect.y + rect.h
-    ) {
+      e.clientY <= rect.y + rect.h;
+
+    // If an annotation tool is active and click is inside the selection rect, start drawing
+    if (tool !== "none" && insideRect && rect) {
       const lx = e.clientX - rect.x;
       const ly = e.clientY - rect.y;
       if (tool === "text") {
@@ -151,11 +174,22 @@ export function OverlayWindow() {
       return;
     }
 
+    // When no annotation tool is active, dragging inside the selection moves it
+    if (tool === "none" && insideRect && rect) {
+      setInteraction({
+        kind: "move",
+        startX: e.clientX,
+        startY: e.clientY,
+        orig: { ...rect },
+      });
+      return;
+    }
+
     // Otherwise start a fresh capture selection
     setTool("none");
     setShapes([]);
     setDraftShape(null);
-    setDragStart({ x: e.clientX, y: e.clientY });
+    setInteraction({ kind: "create", startX: e.clientX, startY: e.clientY });
     setRect({ x: e.clientX, y: e.clientY, w: 0, h: 0 });
   };
 
@@ -171,12 +205,42 @@ export function OverlayWindow() {
       return;
     }
 
-    if (!dragStart) return;
-    const x = Math.min(dragStart.x, e.clientX);
-    const y = Math.min(dragStart.y, e.clientY);
-    const w = Math.abs(e.clientX - dragStart.x);
-    const h = Math.abs(e.clientY - dragStart.y);
-    setRect({ x, y, w, h });
+    if (!interaction) return;
+
+    if (interaction.kind === "create") {
+      const x = Math.min(interaction.startX, e.clientX);
+      const y = Math.min(interaction.startY, e.clientY);
+      const w = Math.abs(e.clientX - interaction.startX);
+      const h = Math.abs(e.clientY - interaction.startY);
+      setRect({ x, y, w, h });
+      return;
+    }
+
+    if (interaction.kind === "move") {
+      const dx = e.clientX - interaction.startX;
+      const dy = e.clientY - interaction.startY;
+      const nx = Math.max(0, Math.min(window.innerWidth - interaction.orig.w, interaction.orig.x + dx));
+      const ny = Math.max(0, Math.min(window.innerHeight - interaction.orig.h, interaction.orig.y + dy));
+      setRect({ x: nx, y: ny, w: interaction.orig.w, h: interaction.orig.h });
+      return;
+    }
+
+    if (interaction.kind === "resize") {
+      const dx = e.clientX - interaction.startX;
+      const dy = e.clientY - interaction.startY;
+      const { orig, handle } = interaction;
+      let left = orig.x;
+      let top = orig.y;
+      let right = orig.x + orig.w;
+      let bottom = orig.y + orig.h;
+
+      if (handle.includes("w")) left = Math.min(right - 12, Math.max(0, orig.x + dx));
+      if (handle.includes("e")) right = Math.max(left + 12, Math.min(window.innerWidth, orig.x + orig.w + dx));
+      if (handle.includes("n")) top = Math.min(bottom - 12, Math.max(0, orig.y + dy));
+      if (handle.includes("s")) bottom = Math.max(top + 12, Math.min(window.innerHeight, orig.y + orig.h + dy));
+
+      setRect({ x: left, y: top, w: right - left, h: bottom - top });
+    }
   };
 
   const handleRootMouseUp = () => {
@@ -186,10 +250,12 @@ export function OverlayWindow() {
       return;
     }
 
-    if (dragStart) {
-      setDragStart(null);
-      // Direct-mode hotkeys (e.g. Alt+I for image_translate, Alt+C for silent OCR) commit immediately on release
+    if (interaction) {
+      const wasCreate = interaction.kind === "create";
+      setInteraction(null);
+      // Direct-mode hotkeys (e.g. Alt+I for image_translate, Alt+C for silent OCR) commit immediately on first draw
       if (
+        wasCreate &&
         session &&
         rect &&
         rect.w > 12 &&
@@ -237,6 +303,14 @@ export function OverlayWindow() {
     return null;
   }
 
+  const hasSelection = rect !== null && rect.w > 2 && rect.h > 2;
+  const toolbarWidth = 760;
+  const toolbarTop = rect
+    ? rect.y + rect.h + 56 <= window.innerHeight
+      ? rect.y + rect.h + 10
+      : Math.max(12, rect.y - 50)
+    : 12;
+
   return (
     <div
       className="overlay-root"
@@ -252,12 +326,13 @@ export function OverlayWindow() {
         className="overlay-bg"
         draggable={false}
       />
-      <div className="overlay-dim" />
+      {/* Only dim the full screen before selection; once selected, box-shadow dims only OUTSIDE so selection stays 100% crisp */}
+      {!hasSelection && <div className="overlay-dim" />}
 
-      {rect && rect.w > 2 && rect.h > 2 && (
+      {hasSelection && rect && (
         <>
           <div
-            className="overlay-selection"
+            className={`overlay-selection ${tool === "none" ? "movable" : ""}`}
             style={{
               left: rect.x,
               top: rect.y,
@@ -269,6 +344,18 @@ export function OverlayWindow() {
               {Math.round(rect.w)} × {Math.round(rect.h)}
               {session.mode !== "area" ? ` · ${session.mode}` : ""}
             </span>
+
+            {tool === "none" && !interaction && (
+              <>
+                {HANDLES.map((h) => (
+                  <span
+                    key={h}
+                    className={`resize-handle handle-${h}`}
+                    onMouseDown={(e) => startResize(h, e)}
+                  />
+                ))}
+              </>
+            )}
           </div>
 
           <canvas
@@ -308,14 +395,31 @@ export function OverlayWindow() {
             />
           )}
 
-          {!dragStart && (
+          {!interaction && (
             <div
               className="overlay-toolbar"
               style={{
-                left: Math.max(12, Math.min(rect.x, window.innerWidth - 740)),
-                top: Math.min(rect.y + rect.h + 10, window.innerHeight - 54),
+                left: Math.max(12, Math.min(rect.x, window.innerWidth - toolbarWidth)),
+                top: toolbarTop,
               }}
             >
+              <div className="toolbar-group">
+                <button disabled={busy} className="primary" onClick={() => void commit("image_translate")}>
+                  {busy ? "处理中..." : "原图翻译"}
+                </button>
+                <button disabled={busy} onClick={() => void commit("ocr")}>
+                  OCR
+                </button>
+                <button disabled={busy} onClick={() => void commit("pin")}>
+                  贴图
+                </button>
+                <button disabled={busy} onClick={() => void commit("copy")}>
+                  复制
+                </button>
+              </div>
+
+              <span className="toolbar-sep" />
+
               <div className="toolbar-group">
                 <button
                   className={tool === "rect" ? "active" : ""}
@@ -366,23 +470,9 @@ export function OverlayWindow() {
 
               <span className="toolbar-sep" />
 
-              <div className="toolbar-group">
-                <button disabled={busy} className="primary" onClick={() => void commit("image_translate")}>
-                  原图翻译
-                </button>
-                <button disabled={busy} onClick={() => void commit("ocr")}>
-                  OCR
-                </button>
-                <button disabled={busy} onClick={() => void commit("pin")}>
-                  贴图
-                </button>
-                <button disabled={busy} onClick={() => void commit("copy")}>
-                  复制
-                </button>
-                <button disabled={busy} onClick={() => void ipc.captureCancel()}>
-                  取消
-                </button>
-              </div>
+              <button disabled={busy} onClick={() => void ipc.captureCancel()}>
+                取消
+              </button>
             </div>
           )}
         </>

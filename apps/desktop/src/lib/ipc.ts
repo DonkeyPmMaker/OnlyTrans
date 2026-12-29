@@ -111,4 +111,22 @@ export const ipc = {
     invoke<void>("set_api_key", { providerId, apiKey }),
   hasApiKey: (providerId: string) =>
     invoke<boolean>("has_api_key", { providerId }),
+  copyPngBase64: (pngBase64: string) =>
+    invoke<void>("copy_png_base64", { pngBase64 }),
+  pinPngBase64: (pngBase64: string) =>
+    invoke<string>("pin_png_base64", { pngBase64 }),
+  savePngBase64: (pngBase64: string) =>
+    invoke<string>("save_png_base64", { pngBase64 }),
+  testTranslationConnection: (
+    baseUrl: string,
+    model: string,
+    targetLang: string,
+    apiKeyOverride?: string
+  ) =>
+    invoke<string>("test_translation_connection", {
+      baseUrl,
+      model,
+      targetLang,
+      apiKeyOverride: apiKeyOverride?.trim() || null,
+    }),
 };

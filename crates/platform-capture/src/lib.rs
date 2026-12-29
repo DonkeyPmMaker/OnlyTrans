@@ -35,15 +35,30 @@ pub struct CapturedFrame {
     pub png_bytes: Vec<u8>,
 }
 
-/// Capture the primary monitor (or the monitor containing cursor) and return
-/// both the decoded RGBA image and encoded PNG bytes for zero-base64 custom protocol transfer.
+/// Capture the primary monitor and return both the decoded RGBA image and encoded PNG bytes.
 pub fn capture_primary_monitor() -> Result<CapturedFrame> {
+    capture_monitor_at(None)
+}
+
+/// Capture the monitor containing `cursor_pos` (if provided), falling back to the primary monitor.
+/// Returns both the decoded RGBA image and encoded PNG bytes for zero-base64 custom protocol transfer.
+pub fn capture_monitor_at(cursor_pos: Option<(i32, i32)>) -> Result<CapturedFrame> {
     let monitors = xcap::Monitor::all().context("failed to enumerate monitors")?;
-    let monitor = monitors
-        .into_iter()
-        .find(|m| m.is_primary())
-        .or_else(|| xcap::Monitor::all().ok()?.into_iter().next())
-        .context("no monitor found")?;
+    let monitor = if let Some((cx, cy)) = cursor_pos {
+        monitors
+            .iter()
+            .position(|m| monitor_contains_point(m, cx, cy))
+            .or_else(|| monitors.iter().position(|m| m.is_primary()))
+            .or(if monitors.is_empty() { None } else { Some(0) })
+            .map(|idx| monitors.into_iter().nth(idx).unwrap())
+    } else {
+        monitors
+            .iter()
+            .position(|m| m.is_primary())
+            .or(if monitors.is_empty() { None } else { Some(0) })
+            .map(|idx| monitors.into_iter().nth(idx).unwrap())
+    }
+    .context("no monitor found")?;
 
     let info = MonitorInfo {
         id: monitor.id(),
@@ -71,6 +86,23 @@ pub fn capture_primary_monitor() -> Result<CapturedFrame> {
         image,
         png_bytes,
     })
+}
+
+fn monitor_contains_point(m: &xcap::Monitor, cx: i32, cy: i32) -> bool {
+    let x0 = m.x();
+    let y0 = m.y();
+    let x1 = x0.saturating_add(m.width() as i32);
+    let y1 = y0.saturating_add(m.height() as i32);
+    if cx >= x0 && cx < x1 && cy >= y0 && cy < y1 {
+        return true;
+    }
+    let sf = m.scale_factor();
+    if sf > 0.0 && (sf - 1.0).abs() > 0.01 {
+        let lx = (cx as f32 / sf).round() as i32;
+        let ly = (cy as f32 / sf).round() as i32;
+        return lx >= x0 && lx < x1 && ly >= y0 && ly < y1;
+    }
+    false
 }
 
 /// List visible desktop windows for snap-to-window selection during capture.
