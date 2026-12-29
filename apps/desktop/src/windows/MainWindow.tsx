@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { AppSettings, ipc } from "../lib/ipc";
+import logoUrl from "../assets/logo.svg";
 
 function formatHotkeyFromEvent(e: React.KeyboardEvent): string | null {
   const modOnly = ["Control", "Alt", "Shift", "Meta"];
@@ -231,6 +232,7 @@ export function MainWindow() {
         }}
       >
         <div className="widget-hero">
+          <img src={logoUrl} alt="OnlyTrans" className="widget-logo" draggable={false} />
           <div className="widget-title">OnlyTrans</div>
           <div className="widget-subtitle">框一下，外文原地变中文</div>
           <div className="widget-status">
@@ -310,9 +312,7 @@ export function MainWindow() {
         }}
       >
         <div className="brand-lockup">
-          <span className="brand-mark">
-            <IconSparkle />
-          </span>
+          <img src={logoUrl} alt="OnlyTrans" className="brand-logo-img" draggable={false} />
           <span className="brand-name">OnlyTrans</span>
         </div>
 

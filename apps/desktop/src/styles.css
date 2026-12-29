@@ -110,7 +110,17 @@ kbd {
 
 .widget-hero {
   text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
   animation: bob 5.5s ease-in-out infinite;
+}
+
+.widget-logo {
+  width: 64px;
+  height: 64px;
+  margin-bottom: 10px;
+  filter: drop-shadow(0 12px 28px rgba(76, 99, 246, 0.55));
 }
 
 @keyframes bob {
@@ -295,15 +305,11 @@ kbd {
   gap: 8px;
 }
 
-.brand-mark {
+.brand-logo-img {
   width: 26px;
   height: 26px;
-  border-radius: 8px;
-  background: linear-gradient(135deg, #5b7cff, #8b5cf6);
-  color: #fff;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
+  display: block;
+  filter: drop-shadow(0 2px 8px rgba(76, 99, 246, 0.45));
 }
 
 .brand-name {
