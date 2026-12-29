@@ -23,9 +23,17 @@ export function PinWindow({ imageId }: { imageId: string }) {
     const win = getCurrentWindow();
     try {
       const size = await win.innerSize();
+      const ratio = size.height > 0 ? size.width / size.height : 1;
       const factor = e.deltaY < 0 ? 1.1 : 0.91;
-      const newW = Math.round(Math.max(120, Math.min(1800, size.width * factor)));
-      const newH = Math.round(Math.max(80, Math.min(1200, size.height * factor)));
+      let newW = Math.round(Math.max(120, Math.min(1800, size.width * factor)));
+      let newH = Math.round(newW / ratio);
+      if (newH < 80) {
+        newH = 80;
+        newW = Math.round(newH * ratio);
+      } else if (newH > 1200) {
+        newH = 1200;
+        newW = Math.round(newH * ratio);
+      }
       await win.setSize(new PhysicalSize(newW, newH));
     } catch {
       // ignore resize error

@@ -215,6 +215,25 @@ pub(crate) fn trigger_capture_with_mode(
     mode: &str,
 ) -> Result<CaptureSessionPayload, String> {
     let state = app.state::<Arc<AppState>>();
+    // Guard against re-entrant capture: hide any visible overlay or toast before grabbing the screen
+    // so we never accidentally freeze our own dim overlay or toast into the screenshot.
+    let mut hid_ui = false;
+    if let Some(ov) = app.get_webview_window("overlay") {
+        if ov.is_visible().unwrap_or(false) {
+            let _ = ov.hide();
+            hid_ui = true;
+        }
+    }
+    if let Some(tw) = app.get_webview_window("toast") {
+        if tw.is_visible().unwrap_or(false) {
+            let _ = tw.hide();
+            hid_ui = true;
+        }
+    }
+    if hid_ui {
+        std::thread::sleep(std::time::Duration::from_millis(35));
+    }
+
     let cursor_pos = app
         .cursor_position()
         .ok()

@@ -164,19 +164,6 @@ export function TranslatedWindow({ imageId }: { imageId: string }) {
             }}
           />
 
-          {isLoading && (
-            <div className="trans-loading-pill">
-              <span className="mini-spinner" />
-              <span>正在翻译...</span>
-            </div>
-          )}
-
-          {toast && <div className="trans-toast-pill">{toast}</div>}
-
-          {!isLoading && data?.note && (
-            <div className="trans-note-pill">{data.note}</div>
-          )}
-
           {!isLoading &&
             viewMode === "overlay" &&
             !showOriginal &&
@@ -217,15 +204,29 @@ export function TranslatedWindow({ imageId }: { imageId: string }) {
                 </div>
               );
             })}
-
-          {!isLoading && viewMode === "text" && (
-            <div className="trans-text-card">
-              <div className="trans-text-content">
-                {allTranslatedText || data?.ocr_text || "未识别到文本"}
-              </div>
-            </div>
-          )}
         </div>
+
+        {/* Loading, toast, note, and text card live in the full canvas so narrow crops never clip them */}
+        {isLoading && (
+          <div className="trans-loading-pill">
+            <span className="mini-spinner" />
+            <span>正在翻译...</span>
+          </div>
+        )}
+
+        {toast && <div className="trans-toast-pill">{toast}</div>}
+
+        {!isLoading && data?.note && (
+          <div className="trans-note-pill">{data.note}</div>
+        )}
+
+        {!isLoading && viewMode === "text" && (
+          <div className="trans-text-card">
+            <div className="trans-text-content">
+              {allTranslatedText || data?.ocr_text || "未识别到文本"}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Tiny floating frosted-glass capsule hovering on transparent space below the text */}
