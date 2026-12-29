@@ -67,6 +67,114 @@ fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client> {
         .context("failed to build HTTP client")
 }
 
+fn map_edge_lang(code: &str) -> &str {
+    match code.trim() {
+        "zh-CN" | "zh" | "zh-Hans" => "zh-Hans",
+        "zh-TW" | "zh-HK" | "zh-Hant" => "zh-Hant",
+        "en" | "en-US" | "en-GB" => "en",
+        "ja" | "jp" => "ja",
+        "ko" | "kr" => "ko",
+        "fr" => "fr",
+        "de" => "de",
+        other => other,
+    }
+}
+
+async fn fetch_edge_translate_token(client: &reqwest::Client) -> Result<String> {
+    let resp = client
+        .get("https://edge.microsoft.com/translate/auth")
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 Edg/130.0.0.0",
+        )
+        .send()
+        .await
+        .context("无法连接内置免费翻译服务")?;
+    if !resp.status().is_success() {
+        anyhow::bail!("免费翻译鉴权失败: HTTP {}", resp.status());
+    }
+    let token = resp.text().await?.trim().to_string();
+    if token.is_empty() {
+        anyhow::bail!("免费翻译服务返回空令牌");
+    }
+    Ok(token)
+}
+
+/// Zero-config free batch translation using Microsoft Edge Translator endpoint
+/// (works directly in China & globally without API key).
+pub async fn translate_blocks_free(
+    blocks: &[BatchBlockInput],
+    target_lang: &str,
+) -> Result<Vec<BatchBlockOutput>> {
+    if blocks.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let client = build_http_client(20)?;
+    let token = fetch_edge_translate_token(&client).await?;
+    let to = map_edge_lang(target_lang);
+    let url = format!(
+        "https://api-edge.cognitive.microsofttranslator.com/translate?from=&to={to}&api-version=3.0&includeSentenceLength=false"
+    );
+
+    let payload: Vec<serde_json::Value> = blocks
+        .iter()
+        .map(|b| serde_json::json!({ "Text": b.text }))
+        .collect();
+
+    let resp = client
+        .post(&url)
+        .bearer_auth(&token)
+        .json(&payload)
+        .send()
+        .await
+        .context("免费翻译请求失败")?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        let snippet: String = body.chars().take(160).collect();
+        anyhow::bail!("免费翻译服务返回 HTTP {status}: {snippet}");
+    }
+
+    let arr: Vec<serde_json::Value> = resp
+        .json()
+        .await
+        .context("免费翻译返回数据解析失败")?;
+
+    let mut out = Vec::with_capacity(blocks.len());
+    for (idx, blk) in blocks.iter().enumerate() {
+        let translated = arr
+            .get(idx)
+            .and_then(|item| item["translations"][0]["text"].as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| blk.text.clone());
+        out.push(BatchBlockOutput {
+            id: blk.id.clone(),
+            translated,
+        });
+    }
+    Ok(out)
+}
+
+/// Zero-config free single-text translation using Microsoft Edge Translator endpoint.
+pub async fn translate_text_free(text: &str, target_lang: &str, split_identifier: bool) -> Result<String> {
+    let prepared = if split_identifier {
+        preprocess_identifier(text)
+    } else {
+        text.to_string()
+    };
+    let blocks = vec![BatchBlockInput {
+        id: "0".into(),
+        text: prepared,
+    }];
+    let mut results = translate_blocks_free(&blocks, target_lang).await?;
+    Ok(results
+        .pop()
+        .map(|r| r.translated)
+        .unwrap_or_default())
+}
+
 /// Verify that the configured OpenAI-compatible endpoint responds to a tiny translation request.
 pub async fn test_openai_connection(cfg: &OpenAiCompatConfig, target_lang: &str) -> Result<String> {
     let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));

@@ -173,6 +173,15 @@ pub fn encode_png(img: &RgbaImage) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// Encode RGBA image to uncompressed BMP bytes (orders of magnitude faster than PNG for local IPC/OCR).
+pub fn encode_bmp(img: &RgbaImage) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    DynamicImage::ImageRgba8(img.clone())
+        .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Bmp)
+        .context("failed to encode BMP")?;
+    Ok(buf)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

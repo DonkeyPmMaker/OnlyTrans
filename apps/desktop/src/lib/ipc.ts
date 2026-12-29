@@ -56,8 +56,18 @@ export interface CommitResponse {
   note: string | null;
 }
 
+export interface TranslatedImageState {
+  image_id: string;
+  status: "loading" | "ready" | "error";
+  ocr_text: string;
+  translated_blocks: OverlayTranslatedBlock[];
+  note: string | null;
+}
+
 export interface AppSettings {
   target_lang: string;
+  engine_mode: string;
+  onboarding_done: boolean;
   double_copy_translate: boolean;
   openai_base_url: string;
   openai_model: string;
@@ -129,4 +139,12 @@ export const ipc = {
       targetLang,
       apiKeyOverride: apiKeyOverride?.trim() || null,
     }),
+  getTranslatedResult: (imageId: string) =>
+    invoke<TranslatedImageState | null>("get_translated_result", { imageId }),
+  completeOnboarding: () => invoke<void>("complete_onboarding"),
+  openMainView: (view: string) => invoke<void>("open_main_view", { view }),
+  copyCachedImage: (imageId: string) =>
+    invoke<void>("copy_cached_image", { imageId }),
+  saveCachedImage: (imageId: string) =>
+    invoke<string>("save_cached_image", { imageId }),
 };

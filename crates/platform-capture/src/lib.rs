@@ -75,16 +75,16 @@ pub fn capture_monitor_at(cursor_pos: Option<(i32, i32)>) -> Result<CapturedFram
         .capture_image()
         .context("failed to capture monitor image (check macOS Screen Recording permission)")?;
 
-    let mut png_bytes = Vec::new();
+    let mut bmp_bytes = Vec::new();
     DynamicImage::ImageRgba8(image.clone())
-        .write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
-        .context("failed to encode captured frame as PNG")?;
+        .write_to(&mut Cursor::new(&mut bmp_bytes), ImageFormat::Bmp)
+        .context("failed to encode captured frame as BMP")?;
 
     Ok(CapturedFrame {
         frame_id: Uuid::new_v4().to_string(),
         monitor: info,
         image,
-        png_bytes,
+        png_bytes: bmp_bytes,
     })
 }
 
@@ -103,6 +103,27 @@ fn monitor_contains_point(m: &xcap::Monitor, cx: i32, cy: i32) -> bool {
         return lx >= x0 && lx < x1 && ly >= y0 && ly < y1;
     }
     false
+}
+
+/// Return metadata of the monitor containing `cursor_pos`, falling back to the primary monitor.
+pub fn monitor_at_point(cursor_pos: Option<(i32, i32)>) -> Result<MonitorInfo> {
+    let monitors = xcap::Monitor::all().context("failed to enumerate monitors")?;
+    let idx = cursor_pos
+        .and_then(|(cx, cy)| monitors.iter().position(|m| monitor_contains_point(m, cx, cy)))
+        .or_else(|| monitors.iter().position(|m| m.is_primary()))
+        .or(if monitors.is_empty() { None } else { Some(0) })
+        .context("no monitor found")?;
+    let m = &monitors[idx];
+    Ok(MonitorInfo {
+        id: m.id(),
+        name: m.name().to_string(),
+        x: m.x(),
+        y: m.y(),
+        width: m.width(),
+        height: m.height(),
+        scale_factor: m.scale_factor(),
+        is_primary: m.is_primary(),
+    })
 }
 
 /// List visible desktop windows for snap-to-window selection during capture.

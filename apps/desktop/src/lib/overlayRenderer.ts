@@ -153,28 +153,33 @@ export function compositeTranslatedImagePng(
     const [fr, fg, fb, fa] = blk.fg_rgba;
 
     ctx.save();
-    drawRoundedRect(ctx, x, y, width, height, blk.is_complex_bg ? 6 : 3);
+    drawRoundedRect(ctx, x - 1, y - 1, width + 2, height + 2, blk.is_complex_bg ? 6 : 3);
+    ctx.shadowColor = `rgba(${br}, ${bg}, ${bb}, 0.92)`;
+    ctx.shadowBlur = 6;
     ctx.fillStyle = `rgba(${br}, ${bg}, ${bb}, ${ba / 255})`;
     ctx.fill();
+    ctx.shadowBlur = 0;
     ctx.clip();
 
-    const padX = Math.min(8, width * 0.06);
-    const padY = Math.min(4, height * 0.08);
+    const padX = Math.min(4, width * 0.04);
+    const padY = Math.min(2, height * 0.06);
     const availW = Math.max(8, width - padX * 2);
 
-    const fontPx = computeAutoFitFontSize(blk.dst, width, height, 11, 56);
-    ctx.font = `500 ${fontPx}px "Microsoft YaHei", "PingFang SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+    const fontPx = computeAutoFitFontSize(blk.dst, width, height, 11, 52);
+    ctx.font = `500 ${fontPx}px "Microsoft YaHei UI", "PingFang SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
     ctx.fillStyle = `rgba(${fr}, ${fg}, ${fb}, ${fa / 255})`;
-    ctx.textAlign = "center";
+    const isShortLabel = blk.dst.trim().length <= 6 && width < height * 4.5;
+    ctx.textAlign = isShortLabel ? "center" : "left";
     ctx.textBaseline = "middle";
 
     const lines = wrapTextForCanvas(ctx, blk.dst, availW);
-    const lineHeight = fontPx * 1.24;
+    const lineHeight = fontPx * 1.18;
     const totalTextH = lines.length * lineHeight;
     let curY = y + Math.max(padY + lineHeight / 2, (height - totalTextH) / 2 + lineHeight / 2);
+    const drawX = isShortLabel ? x + width / 2 : x + padX;
 
     for (const line of lines) {
-      ctx.fillText(line, x + width / 2, curY, availW);
+      ctx.fillText(line, drawX, curY, availW);
       curY += lineHeight;
     }
 

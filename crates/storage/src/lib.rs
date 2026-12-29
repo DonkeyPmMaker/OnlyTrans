@@ -32,6 +32,8 @@ pub struct TranslateRecord {
 #[serde(default)]
 pub struct AppSettings {
     pub target_lang: String,
+    pub engine_mode: String, // "free" | "openai"
+    pub onboarding_done: bool,
     pub double_copy_translate: bool,
     pub openai_base_url: String,
     pub openai_model: String,
@@ -45,6 +47,8 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             target_lang: "zh-CN".into(),
+            engine_mode: "openai".into(),
+            onboarding_done: false,
             double_copy_translate: false,
             openai_base_url: "https://api.openai.com/v1".into(),
             openai_model: "gpt-4o-mini".into(),
