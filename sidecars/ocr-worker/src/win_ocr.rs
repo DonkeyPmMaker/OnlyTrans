@@ -2,12 +2,33 @@
 use ocr_engine::{BBox, OcrBlock};
 use std::path::{Path, PathBuf};
 
-/// Locate optional local ONNX PP-OCRv4 model directory (`det.onnx`, `rec.onnx`, `ppocr_keys_v1.txt`).
+/// Locate local ONNX PP-OCRv4 model directory (`det.onnx`, `rec.onnx`, `ppocr_keys_v1.txt`).
+/// Priority:
+/// 1. `ONLYTRANS_OCR_MODEL_DIR` env override
+/// 2. Bundled installation directories next to the executable
+/// 3. User local data directory (`%LOCALAPPDATA%\OnlyTrans\models\ocr`)
 pub fn detect_onnx_model_dir() -> Option<PathBuf> {
     if let Ok(env_dir) = std::env::var("ONLYTRANS_OCR_MODEL_DIR") {
         let p = PathBuf::from(env_dir);
         if has_required_onnx_files(&p) {
             return Some(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let mut candidates = vec![
+                dir.join("ocr-models"),
+                dir.join("resources").join("ocr-models"),
+            ];
+            if let Some(parent) = dir.parent() {
+                candidates.push(parent.join("ocr-models"));
+                candidates.push(parent.join("resources").join("ocr-models"));
+            }
+            for p in candidates {
+                if has_required_onnx_files(&p) {
+                    return Some(p);
+                }
+            }
         }
     }
     if let Some(local_data) = dirs::data_local_dir() {

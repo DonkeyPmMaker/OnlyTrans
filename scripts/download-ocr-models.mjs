@@ -6,6 +6,7 @@
  * Usage:
  *   node scripts/download-ocr-models.mjs [--dir <custom_dir>]
  */
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -13,6 +14,7 @@ import path from "node:path";
 const MODELS = [
   {
     name: "det.onnx",
+    sha256: "d2a7720d45a54257208b1e13e36a8479894cb74155a5efe29462512d42f49da9",
     urls: [
       "https://huggingface.co/SWHL/RapidOCR/resolve/main/PP-OCRv4/ch_PP-OCRv4_det_infer.onnx",
       "https://hf-mirror.com/SWHL/RapidOCR/resolve/main/PP-OCRv4/ch_PP-OCRv4_det_infer.onnx",
@@ -20,6 +22,7 @@ const MODELS = [
   },
   {
     name: "rec.onnx",
+    sha256: "48fc40f24f6d2a207a2b1091d3437eb3cc3eb6b676dc3ef9c37384005483683b",
     urls: [
       "https://huggingface.co/SWHL/RapidOCR/resolve/main/PP-OCRv4/ch_PP-OCRv4_rec_infer.onnx",
       "https://hf-mirror.com/SWHL/RapidOCR/resolve/main/PP-OCRv4/ch_PP-OCRv4_rec_infer.onnx",
@@ -27,11 +30,16 @@ const MODELS = [
   },
   {
     name: "ppocr_keys_v1.txt",
+    sha256: "28b2362ad4ab2dc38769aa72feb535e3a9ddb3fd2a7585a05920e6393b1dc7f7",
     urls: [
       "https://raw.githubusercontent.com/PaddlePaddle/PaddleOCR/release/2.7/ppocr/utils/ppocr_keys_v1.txt",
     ],
   },
 ];
+
+function sha256Hex(buf) {
+  return crypto.createHash("sha256").update(buf).digest("hex");
+}
 
 function defaultModelDir() {
   if (process.platform === "win32") {
@@ -54,8 +62,12 @@ console.log(`[download-ocr-models] target directory: ${outDir}`);
 for (const item of MODELS) {
   const dest = path.join(outDir, item.name);
   if (fs.existsSync(dest) && fs.statSync(dest).size > 0) {
-    console.log(`[download-ocr-models] already exists, skipping: ${item.name}`);
-    continue;
+    const existingHash = sha256Hex(fs.readFileSync(dest));
+    if (existingHash === item.sha256) {
+      console.log(`[download-ocr-models] already exists (sha256 ok), skipping: ${item.name}`);
+      continue;
+    }
+    console.warn(`[download-ocr-models] sha256 mismatch for existing ${item.name} (${existingHash}), re-downloading...`);
   }
   let downloaded = false;
   let lastErr = null;
@@ -67,8 +79,12 @@ for (const item of MODELS) {
         throw new Error(`HTTP ${resp.status}`);
       }
       const buf = Buffer.from(await resp.arrayBuffer());
+      const actualHash = sha256Hex(buf);
+      if (actualHash !== item.sha256) {
+        throw new Error(`SHA256 mismatch: expected ${item.sha256}, got ${actualHash}`);
+      }
       fs.writeFileSync(dest, buf);
-      console.log(`[download-ocr-models] saved ${item.name} (${(buf.length / 1024 / 1024).toFixed(2)} MB)`);
+      console.log(`[download-ocr-models] saved ${item.name} (${(buf.length / 1024 / 1024).toFixed(2)} MB, sha256 ok)`);
       downloaded = true;
       break;
     } catch (err) {
