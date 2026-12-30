@@ -851,9 +851,10 @@ async fn capture_commit(
                     // Keep exact 1:1 physical pixel size of the captured selection (never stretch or shrink)
                     let phys_w = cropped.width().clamp(24, mon.width.max(24));
                     let phys_h = cropped.height().clamp(24, mon.height.max(24));
-                    // Move to target monitor FIRST so Windows applies target monitor DPI, then set size
+                    // Move to target monitor FIRST so Windows applies target monitor DPI, set size, then re-pin position
                     let _ = win.set_position(tauri::PhysicalPosition::new(phys_x, phys_y));
                     let _ = win.set_size(tauri::PhysicalSize::new(phys_w, phys_h));
+                    let _ = win.set_position(tauri::PhysicalPosition::new(phys_x, phys_y));
                 }
                 #[cfg(not(target_os = "windows"))]
                 {
@@ -988,9 +989,10 @@ async fn capture_commit(
                                 .y
                                 .saturating_add(req.rect.y as i32)
                                 .clamp(mon.y + 4, (mon.y + (mon.height as i32) - (phys_h as i32) - 4).max(mon.y + 4));
-                            // IMPORTANT: set_position BEFORE set_size so WM_DPICHANGED fires first!
+                            // IMPORTANT: set_position BEFORE set_size so WM_DPICHANGED fires first, then re-pin exact physical position
                             let _ = win.set_position(tauri::PhysicalPosition::new(phys_x, phys_y));
                             let _ = win.set_size(tauri::PhysicalSize::new(phys_w, phys_h));
+                            let _ = win.set_position(tauri::PhysicalPosition::new(phys_x, phys_y));
                         }
                         #[cfg(not(target_os = "windows"))]
                         {
