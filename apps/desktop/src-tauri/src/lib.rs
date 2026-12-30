@@ -361,7 +361,7 @@ fn prewarm_windows(app: &AppHandle, state: &Arc<AppState>) {
     spawn_standby_trans(app, state);
 }
 
-fn hide_all_overlays(app: &AppHandle) -> bool {
+fn hide_all_overlays(app: &AppHandle, schedule_clear: bool) -> bool {
     let mut hid_any = false;
     let mut hidden_labels = Vec::new();
     for (label, win) in app.webview_windows() {
@@ -369,13 +369,15 @@ fn hide_all_overlays(app: &AppHandle) -> bool {
             if win.is_visible().unwrap_or(false) {
                 let _ = win.hide();
                 hid_any = true;
+                if schedule_clear {
+                    hidden_labels.push(label);
+                }
             }
-            hidden_labels.push(label);
         }
     }
-    // Defer clearing frontend DOM until after Windows finishes hiding the HWND
-    // so the frozen screenshot never unmounts while the overlay is still on screen!
-    if !hidden_labels.is_empty() {
+    // Defer clearing frontend DOM only when hiding an actually-visible overlay on cancel/commit,
+    // never when starting a new capture session!
+    if schedule_clear && !hidden_labels.is_empty() {
         let app_c = app.clone();
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(80)).await;
@@ -396,8 +398,9 @@ pub(crate) fn trigger_capture_with_mode(
     mode: &str,
 ) -> Result<CaptureSessionPayload, String> {
     let state = app.state::<Arc<AppState>>();
-    // Guard against re-entrant capture: hide any visible overlays or toast before grabbing screens.
-    let mut hid_ui = hide_all_overlays(app);
+    // Guard against re-entrant capture: hide any visible overlays or toast before grabbing screens,
+    // without scheduling a delayed clear that could race with the new capture://ready!
+    let mut hid_ui = hide_all_overlays(app, false);
     if let Some(tw) = app.get_webview_window("toast") {
         if tw.is_visible().unwrap_or(false) {
             let _ = tw.hide();
@@ -664,7 +667,7 @@ fn capture_start(app: AppHandle, mode: Option<String>) -> Result<CaptureSessionP
 
 #[tauri::command]
 fn capture_cancel(app: AppHandle) -> Result<(), String> {
-    hide_all_overlays(&app);
+    hide_all_overlays(&app, true);
     Ok(())
 }
 
@@ -683,7 +686,7 @@ async fn capture_commit(
     state: tauri::State<'_, Arc<AppState>>,
     req: CommitRequest,
 ) -> Result<CommitResponse, String> {
-    hide_all_overlays(&app);
+    hide_all_overlays(&app, true);
 
     let source_monitor = {
         state
