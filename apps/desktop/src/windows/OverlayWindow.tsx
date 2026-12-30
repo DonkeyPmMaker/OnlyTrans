@@ -56,11 +56,11 @@ export function OverlayWindow() {
   const activeFrameIdRef = useRef<string | null>(null);
 
   useEffect(() => {
-    const unlistenReady = listen<CaptureSessionPayload>("capture://ready", (ev) => {
-      activeFrameIdRef.current = ev.payload.frame_id;
+    const applySession = (payload: CaptureSessionPayload) => {
+      activeFrameIdRef.current = payload.frame_id;
       setImageReady(false);
-      setSession(ev.payload);
-      setWindows(ev.payload.windows ?? []);
+      setSession(payload);
+      setWindows(payload.windows ?? []);
       setInteraction(null);
       setRect(null);
       setTool("none");
@@ -68,6 +68,34 @@ export function OverlayWindow() {
       setDraftShape(null);
       setTextDraft(null);
       setBusy(false);
+    };
+
+    // If this is a newly created secondary-monitor overlay, load its initial session immediately
+    const initialFrameId = new URLSearchParams(window.location.search).get("frameId");
+    if (initialFrameId) {
+      void ipc.getCaptureSession(initialFrameId).then((s) => {
+        if (s && !activeFrameIdRef.current) {
+          applySession(s);
+        }
+      });
+    }
+
+    const unlistenReady = listen<CaptureSessionPayload>("capture://ready", (ev) => {
+      applySession(ev.payload);
+    });
+
+    const unlistenClear = listen("capture://clear", () => {
+      activeFrameIdRef.current = null;
+      setImageReady(false);
+      setSession(null);
+      setWindows([]);
+      setRect(null);
+      setCursor(null);
+      setInteraction(null);
+      setTool("none");
+      setShapes([]);
+      setDraftShape(null);
+      setTextDraft(null);
     });
 
     const unlistenWindows = listen<CaptureWindowsEvent>("capture://windows", (ev) => {
@@ -78,6 +106,7 @@ export function OverlayWindow() {
 
     return () => {
       void unlistenReady.then((fn) => fn());
+      void unlistenClear.then((fn) => fn());
       void unlistenWindows.then((fn) => fn());
     };
   }, []);

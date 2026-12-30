@@ -34,6 +34,7 @@ pub struct AppSettings {
     pub target_lang: String,
     pub engine_mode: String, // "free" | "openai"
     pub onboarding_done: bool,
+    pub overlay_font_size: u32,
     pub double_copy_translate: bool,
     pub openai_base_url: String,
     pub openai_model: String,
@@ -49,6 +50,7 @@ impl Default for AppSettings {
             target_lang: "zh-CN".into(),
             engine_mode: "openai".into(),
             onboarding_done: false,
+            overlay_font_size: 15,
             double_copy_translate: false,
             openai_base_url: "https://api.openai.com/v1".into(),
             openai_model: "gpt-4o-mini".into(),

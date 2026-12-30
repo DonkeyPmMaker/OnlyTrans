@@ -82,25 +82,43 @@ kbd {
   color: #dbe4ff;
 }
 
-/* ==================== Pure Transparent Floating Desktop Widget (Onboarding) ==================== */
-.widget-onboarding {
+/* ==================== Frosted Floating Desktop Widget (Onboarding) ==================== */
+.widget-onboarding-shell {
   width: 100vw;
   height: 100vh;
   background: rgba(0, 0, 0, 0);
   display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 14px;
+}
+
+.widget-onboarding {
+  width: 100%;
+  height: 100%;
+  border-radius: 22px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background:
+    radial-gradient(420px 200px at 50% 0%, rgba(92, 124, 250, 0.22), transparent 72%),
+    linear-gradient(165deg, rgba(20, 25, 42, 0.82) 0%, rgba(12, 15, 27, 0.88) 100%);
+  backdrop-filter: blur(28px) saturate(160%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.12),
+    0 20px 54px rgba(0, 0, 0, 0.56);
+  display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 18px;
-  padding: 20px 24px;
+  gap: 14px;
+  padding: 18px 24px;
   cursor: grab;
-  animation: springIn 0.42s var(--spring) both;
+  animation: springIn 0.36s var(--spring) both;
 }
 
 @keyframes springIn {
   from {
     opacity: 0;
-    transform: scale(0.92) translateY(8px);
+    transform: scale(0.94) translateY(6px);
   }
   to {
     opacity: 1;
@@ -113,14 +131,13 @@ kbd {
   display: flex;
   flex-direction: column;
   align-items: center;
-  animation: bob 5.5s ease-in-out infinite;
 }
 
 .widget-logo {
-  width: 64px;
-  height: 64px;
-  margin-bottom: 10px;
-  filter: drop-shadow(0 12px 28px rgba(76, 99, 246, 0.55));
+  width: 56px;
+  height: 56px;
+  margin-bottom: 8px;
+  filter: drop-shadow(0 10px 24px rgba(76, 99, 246, 0.5));
 }
 
 @keyframes bob {
@@ -870,16 +887,28 @@ kbd {
 
 .seamless-text-line {
   position: absolute;
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  padding: 0 4px;
-  line-height: 1.15;
-  border-radius: 4px;
+  justify-content: flex-start;
+  text-align: left;
+  width: max-content;
+  height: auto;
+  padding: 2px 6px;
+  line-height: 1.32;
+  font-weight: 500;
+  border-radius: 5px;
+  white-space: normal;
   word-break: break-word;
-  overflow: hidden;
+  overflow: visible;
+  z-index: 2;
   user-select: text;
   cursor: pointer;
-  animation: fadeInLine 0.2s var(--ease) both;
+  animation: fadeInLine 0.18s var(--ease) both;
+}
+
+.seamless-text-line:hover {
+  z-index: 12;
+  outline: 1px dashed rgba(129, 156, 255, 0.85);
 }
 
 @keyframes fadeInLine {
@@ -1260,6 +1289,32 @@ kbd {
   align-items: center;
   justify-content: space-between;
   border-top: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.font-size-row {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+
+.font-slider-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.font-slider-label strong {
+  color: #eef2ff;
+  font-weight: 600;
+  min-width: 34px;
+  display: inline-block;
+}
+
+.font-slider-label input[type="range"] {
+  width: 120px;
+  accent-color: #6382ff;
+  cursor: pointer;
 }
 
 .selection-hint {

@@ -52,7 +52,26 @@ export function PinWindow({ imageId }: { imageId: string }) {
       }}
       title="拖动移动 · 滚轮缩放 · Shift+滚轮调透明度 · 双击或 Esc 关闭"
     >
-      <img src={captureFrameUrl(imageId)} alt="Pinned capture" draggable={false} />
+      <img
+        src={captureFrameUrl(imageId)}
+        alt="Pinned capture"
+        draggable={false}
+        onLoad={(e) => {
+          const img = e.currentTarget;
+          const reveal = () => {
+            requestAnimationFrame(() => {
+              requestAnimationFrame(() => {
+                void getCurrentWindow().show();
+              });
+            });
+          };
+          if (typeof img.decode === "function") {
+            void img.decode().then(reveal, reveal);
+          } else {
+            reveal();
+          }
+        }}
+      />
 
       <div className="pin-hover-dock">
         <button className="dock-btn" onClick={() => void ipc.copyCachedImage(imageId)}>

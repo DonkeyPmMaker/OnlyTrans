@@ -6,7 +6,7 @@ use image::RgbaImage;
 use image_ops::{crop_rgba, decode_qr_codes, encode_bmp, encode_png, sample_block_style, Rect};
 use ocr_engine::{BBox, OcrWorkerClient};
 use platform_capture::{
-    capture_monitor_at, list_visible_windows, monitor_at_point, MonitorInfo, WindowInfo,
+    capture_all_monitors, list_visible_windows, monitor_at_point, MonitorInfo, WindowInfo,
 };
 use platform_selection::{get_selected_text, write_clipboard_rgba, write_clipboard_text};
 use serde::{Deserialize, Serialize};
@@ -38,11 +38,13 @@ struct TranslatedImageState {
     status: String, // "loading" | "ready" | "error"
     ocr_text: String,
     translated_blocks: Vec<OverlayTranslatedBlock>,
+    font_size: u32,
     note: Option<String>,
 }
 
 pub(crate) struct AppState {
     frames: Mutex<HashMap<String, CachedImage>>,
+    capture_sessions: Mutex<HashMap<String, CaptureSessionPayload>>,
     translated_results: Mutex<HashMap<String, TranslatedImageState>>,
     ocr_client: Mutex<Option<OcrWorkerClient>>,
     settings: Mutex<AppSettings>,
@@ -52,6 +54,7 @@ impl AppState {
     fn new() -> Self {
         Self {
             frames: Mutex::new(HashMap::new()),
+            capture_sessions: Mutex::new(HashMap::new()),
             translated_results: Mutex::new(HashMap::new()),
             ocr_client: Mutex::new(None),
             settings: Mutex::new(load_settings()),
@@ -210,20 +213,27 @@ fn locate_ocr_worker() -> Option<PathBuf> {
     None
 }
 
+fn hide_all_overlays(app: &AppHandle) -> bool {
+    let mut hid_any = false;
+    for (label, win) in app.webview_windows() {
+        if label == "overlay" || label.starts_with("overlay-") {
+            if win.is_visible().unwrap_or(false) {
+                let _ = win.hide();
+                hid_any = true;
+            }
+            let _ = win.emit("capture://clear", ());
+        }
+    }
+    hid_any
+}
+
 pub(crate) fn trigger_capture_with_mode(
     app: &AppHandle,
     mode: &str,
 ) -> Result<CaptureSessionPayload, String> {
     let state = app.state::<Arc<AppState>>();
-    // Guard against re-entrant capture: hide any visible overlay or toast before grabbing the screen
-    // so we never accidentally freeze our own dim overlay or toast into the screenshot.
-    let mut hid_ui = false;
-    if let Some(ov) = app.get_webview_window("overlay") {
-        if ov.is_visible().unwrap_or(false) {
-            let _ = ov.hide();
-            hid_ui = true;
-        }
-    }
+    // Guard against re-entrant capture: hide any visible overlays or toast before grabbing screens.
+    let mut hid_ui = hide_all_overlays(app);
     if let Some(tw) = app.get_webview_window("toast") {
         if tw.is_visible().unwrap_or(false) {
             let _ = tw.hide();
@@ -234,78 +244,111 @@ pub(crate) fn trigger_capture_with_mode(
         std::thread::sleep(std::time::Duration::from_millis(35));
     }
 
-    let cursor_pos = app
-        .cursor_position()
-        .ok()
-        .map(|p| (p.x.round() as i32, p.y.round() as i32));
-    let frame = capture_monitor_at(cursor_pos).map_err(|e| e.to_string())?;
-    let windows: Vec<WindowInfo> = Vec::new();
-    let img_w = frame.image.width();
-    let img_h = frame.image.height();
-    let frame_id = frame.frame_id.clone();
+    let frames = capture_all_monitors().map_err(|e| e.to_string())?;
+    let mut first_payload: Option<CaptureSessionPayload> = None;
+    let mut monitor_targets: Vec<(String, String, MonitorInfo)> = Vec::new();
 
-    {
-        let mut map = state.frames.lock().map_err(|e| e.to_string())?;
-        if map.len() > 8 {
-            map.clear();
+    for (idx, frame) in frames.into_iter().enumerate() {
+        let img_w = frame.image.width();
+        let img_h = frame.image.height();
+        let frame_id = frame.frame_id.clone();
+
+        {
+            let mut map = state.frames.lock().map_err(|e| e.to_string())?;
+            if map.len() > 16 {
+                map.clear();
+            }
+            map.insert(
+                frame_id.clone(),
+                CachedImage {
+                    rgba: frame.image,
+                    bytes: frame.png_bytes,
+                    mime: "image/bmp",
+                    monitor: Some(frame.monitor.clone()),
+                },
+            );
         }
-        map.insert(
-            frame_id.clone(),
-            CachedImage {
-                rgba: frame.image,
-                bytes: frame.png_bytes,
-                mime: "image/bmp",
-                monitor: Some(frame.monitor.clone()),
-            },
-        );
+
+        let payload = CaptureSessionPayload {
+            frame_id: frame_id.clone(),
+            mode: mode.to_string(),
+            monitor: frame.monitor.clone(),
+            windows: Vec::new(),
+            image_width: img_w,
+            image_height: img_h,
+        };
+
+        if let Ok(mut sessions) = state.capture_sessions.lock() {
+            if sessions.len() > 16 {
+                sessions.clear();
+            }
+            sessions.insert(frame_id.clone(), payload.clone());
+        }
+
+        let label = if idx == 0 {
+            "overlay".to_string()
+        } else {
+            format!("overlay-{idx}")
+        };
+
+        let existing = app.get_webview_window(&label);
+        let overlay = if let Some(win) = existing {
+            Some(win)
+        } else {
+            let url = format!("index.html?window=overlay&frameId={frame_id}");
+            WebviewWindowBuilder::new(app, &label, WebviewUrl::App(url.into()))
+                .title("OnlyTrans Capture")
+                .decorations(false)
+                .transparent(true)
+                .shadow(false)
+                .always_on_top(true)
+                .skip_taskbar(true)
+                .visible(false)
+                .build()
+                .ok()
+        };
+
+        if let Some(ov) = overlay {
+            #[cfg(target_os = "windows")]
+            {
+                let _ = ov.set_position(tauri::PhysicalPosition::new(
+                    frame.monitor.x,
+                    frame.monitor.y,
+                ));
+                let _ = ov.set_size(tauri::PhysicalSize::new(
+                    frame.monitor.width,
+                    frame.monitor.height,
+                ));
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = ov.set_position(tauri::LogicalPosition::new(
+                    frame.monitor.x as f64,
+                    frame.monitor.y as f64,
+                ));
+                let _ = ov.set_size(tauri::LogicalSize::new(
+                    frame.monitor.width as f64,
+                    frame.monitor.height as f64,
+                ));
+            }
+            let _ = ov.emit("capture://ready", &payload);
+            monitor_targets.push((label, frame_id, frame.monitor.clone()));
+        }
+
+        if first_payload.is_none() {
+            first_payload = Some(payload);
+        }
     }
 
-    let payload = CaptureSessionPayload {
-        frame_id,
-        mode: mode.to_string(),
-        monitor: frame.monitor.clone(),
-        windows,
-        image_width: img_w,
-        image_height: img_h,
-    };
-
-    if let Some(overlay) = app.get_webview_window("overlay") {
-        #[cfg(target_os = "windows")]
-        {
-            let _ = overlay.set_position(tauri::PhysicalPosition::new(
-                frame.monitor.x,
-                frame.monitor.y,
-            ));
-            let _ = overlay.set_size(tauri::PhysicalSize::new(
-                frame.monitor.width,
-                frame.monitor.height,
-            ));
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = overlay.set_position(tauri::LogicalPosition::new(
-                frame.monitor.x as f64,
-                frame.monitor.y as f64,
-            ));
-            let _ = overlay.set_size(tauri::LogicalSize::new(
-                frame.monitor.width as f64,
-                frame.monitor.height as f64,
-            ));
-        }
-        let _ = overlay.emit("capture://ready", &payload);
-        // Overlay window shows itself after img.decode() + double rAF to eliminate any black flash!
-
-        // Asynchronously enumerate visible windows on this monitor for snap-to-window highlighting
-        // without adding a single millisecond to screen-freeze latency.
-        let app_bg = app.clone();
-        let bg_frame_id = payload.frame_id.clone();
-        let mon_bounds = frame.monitor.clone();
-        std::thread::spawn(move || {
-            if let Ok(all_wins) = list_visible_windows() {
+    // Asynchronously enumerate visible windows across all captured monitors for snap-to-window
+    let app_bg = app.clone();
+    std::thread::spawn(move || {
+        if let Ok(all_wins) = list_visible_windows() {
+            for (label, bg_frame_id, mon_bounds) in monitor_targets {
                 let mon_x1 = mon_bounds.x.saturating_add(mon_bounds.width as i32);
                 let mon_y1 = mon_bounds.y.saturating_add(mon_bounds.height as i32);
                 let filtered: Vec<WindowInfo> = all_wins
-                    .into_iter()
+                    .iter()
                     .filter(|w| {
                         let title_l = w.title.to_ascii_lowercase();
                         let app_l = w.app_name.to_ascii_lowercase();
@@ -316,8 +359,9 @@ pub(crate) fn trigger_capture_with_mode(
                         let wy1 = w.y.saturating_add(w.height as i32);
                         wx1 > mon_bounds.x && w.x < mon_x1 && wy1 > mon_bounds.y && w.y < mon_y1
                     })
+                    .cloned()
                     .collect();
-                if let Some(ov) = app_bg.get_webview_window("overlay") {
+                if let Some(ov) = app_bg.get_webview_window(&label) {
                     let _ = ov.emit(
                         "capture://windows",
                         CaptureWindowsPayload {
@@ -327,10 +371,10 @@ pub(crate) fn trigger_capture_with_mode(
                     );
                 }
             }
-        });
-    }
+        }
+    });
 
-    Ok(payload)
+    first_payload.ok_or_else(|| "failed to capture any monitor".to_string())
 }
 
 pub(crate) fn trigger_selection_translate(app: &AppHandle) {
@@ -437,10 +481,17 @@ fn capture_start(app: AppHandle, mode: Option<String>) -> Result<CaptureSessionP
 
 #[tauri::command]
 fn capture_cancel(app: AppHandle) -> Result<(), String> {
-    if let Some(overlay) = app.get_webview_window("overlay") {
-        let _ = overlay.hide();
-    }
+    hide_all_overlays(&app);
     Ok(())
+}
+
+#[tauri::command]
+fn get_capture_session(
+    state: tauri::State<'_, Arc<AppState>>,
+    frame_id: String,
+) -> Result<Option<CaptureSessionPayload>, String> {
+    let sessions = state.capture_sessions.lock().map_err(|e| e.to_string())?;
+    Ok(sessions.get(&frame_id).cloned())
 }
 
 #[tauri::command]
@@ -449,9 +500,7 @@ async fn capture_commit(
     state: tauri::State<'_, Arc<AppState>>,
     req: CommitRequest,
 ) -> Result<CommitResponse, String> {
-    if let Some(overlay) = app.get_webview_window("overlay") {
-        let _ = overlay.hide();
-    }
+    hide_all_overlays(&app);
 
     let source_monitor = {
         state
@@ -568,7 +617,7 @@ async fn capture_commit(
                     let _ = win.set_position(tauri::LogicalPosition::new(pos_x, pos_y));
                 }
             }
-            let _ = win.show();
+            // PinWindow shows itself after image loads + double rAF for zero flash.
 
             Ok(CommitResponse {
                 image_id,
@@ -608,12 +657,14 @@ async fn capture_commit(
             }
 
             // For image_translate, open a frameless transparent widget right over the selected area
+            let font_size = settings.overlay_font_size.clamp(12, 26);
             let trans_win_label = if req.action == "image_translate" {
                 let initial_state = TranslatedImageState {
                     image_id: image_id.clone(),
                     status: "loading".into(),
                     ocr_text: String::new(),
                     translated_blocks: Vec::new(),
+                    font_size,
                     note: Some("正在识别并翻译...".into()),
                 };
                 if let Ok(mut results) = state.translated_results.lock() {
@@ -629,12 +680,15 @@ async fn capture_commit(
                     .as_ref()
                     .map(|m| if m.scale_factor > 0.0 { m.scale_factor as f64 } else { 1.0 })
                     .unwrap_or(1.0);
-                // Reserve 44px logical height below content for the tiny floating glass pill (transparent space!)
-                let bar_logical = 44.0;
-                let init_w = ((req.rect.width as f64) / scale).clamp(280.0, 1180.0);
-                let init_h = ((req.rect.height as f64) / scale + bar_logical).clamp(110.0, 820.0);
+                // Give generous transparent breathing room (right + bottom) so expanded Chinese translations
+                // never clip at the edge, plus 46px below for the floating glass pill!
+                let extra_w_logical = 120.0;
+                let extra_h_logical = 64.0;
+                let init_w = ((req.rect.width as f64) / scale + extra_w_logical).clamp(320.0, 1280.0);
+                let init_h = ((req.rect.height as f64) / scale + extra_h_logical).clamp(130.0, 860.0);
 
-                // Create hidden shadowless transparent widget -> move to target monitor -> set exact physical size -> show!
+                // Create hidden shadowless transparent widget -> move to target monitor -> set exact physical size.
+                // TranslatedWindow shows itself AFTER React paints transparent DOM -> ZERO flash!
                 if let Ok(win) = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(url.into()))
                     .title("OnlyTrans 译图")
                     .inner_size(init_w, init_h)
@@ -650,20 +704,21 @@ async fn capture_commit(
                     if let Some(mon) = &source_monitor {
                         #[cfg(target_os = "windows")]
                         {
-                            let bar_phys = (bar_logical * scale).round() as u32;
+                            let extra_w_phys = (extra_w_logical * scale).round() as u32;
+                            let extra_h_phys = (extra_h_logical * scale).round() as u32;
                             let min_w_phys = (320.0 * scale).round() as u32;
-                            let max_w_phys = (mon.width.saturating_sub(32)).max(min_w_phys);
-                            let max_h_phys = (mon.height.saturating_sub(32)).max(140);
-                            let phys_w = req.rect.width.clamp(min_w_phys, max_w_phys);
-                            let phys_h = req.rect.height.saturating_add(bar_phys).clamp(100, max_h_phys);
+                            let max_w_phys = (mon.width.saturating_sub(24)).max(min_w_phys);
+                            let max_h_phys = (mon.height.saturating_sub(24)).max(160);
+                            let phys_w = req.rect.width.saturating_add(extra_w_phys).clamp(min_w_phys, max_w_phys);
+                            let phys_h = req.rect.height.saturating_add(extra_h_phys).clamp(130, max_h_phys);
                             let phys_x = mon
                                 .x
                                 .saturating_add(req.rect.x as i32)
-                                .clamp(mon.x + 8, mon.x + (mon.width as i32) - (phys_w as i32) - 8);
+                                .clamp(mon.x + 4, (mon.x + (mon.width as i32) - (phys_w as i32) - 4).max(mon.x + 4));
                             let phys_y = mon
                                 .y
                                 .saturating_add(req.rect.y as i32)
-                                .clamp(mon.y + 8, mon.y + (mon.height as i32) - (phys_h as i32) - 8);
+                                .clamp(mon.y + 4, (mon.y + (mon.height as i32) - (phys_h as i32) - 4).max(mon.y + 4));
                             // IMPORTANT: set_position BEFORE set_size so WM_DPICHANGED fires first!
                             let _ = win.set_position(tauri::PhysicalPosition::new(phys_x, phys_y));
                             let _ = win.set_size(tauri::PhysicalSize::new(phys_w, phys_h));
@@ -675,8 +730,6 @@ async fn capture_commit(
                             let _ = win.set_position(tauri::LogicalPosition::new(pos_x, pos_y));
                         }
                     }
-                    let _ = win.show();
-                    let _ = win.set_focus();
                 }
                 Some(label)
             } else {
@@ -926,6 +979,7 @@ async fn capture_commit(
                 status: "ready".into(),
                 ocr_text: ocr_result.full_text.clone(),
                 translated_blocks: translated_blocks.clone(),
+                font_size,
                 note: note.clone(),
             };
             if let Ok(mut results) = state.translated_results.lock() {
@@ -1278,6 +1332,7 @@ pub fn run() {
             capture_start,
             capture_cancel,
             capture_commit,
+            get_capture_session,
             selection_read,
             translate_text,
             get_settings,

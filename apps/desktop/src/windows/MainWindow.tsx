@@ -224,79 +224,84 @@ export function MainWindow() {
   // ==================== Transparent Floating Desktop Widget (Onboarding) ====================
   if (view === "onboarding") {
     return (
-      <div
-        className="widget-onboarding"
-        onMouseDown={(e) => {
-          if ((e.target as HTMLElement).closest("button")) return;
-          void getCurrentWindow().startDragging();
-        }}
-      >
-        <div className="widget-hero">
-          <img src={logoUrl} alt="OnlyTrans" className="widget-logo" draggable={false} />
-          <div className="widget-title">OnlyTrans</div>
-          <div className="widget-subtitle">框一下，外文原地变中文</div>
-          <div className="widget-status">
-            <i className={hasKey ? "dot-ready" : "dot-warn"} />
-            <span>
-              {hasKey
-                ? `AI 翻译已就绪 · ${settings?.openai_model ?? "OpenAI"}`
-                : "点下方「配置 AI」填入 Key 即可使用"}
-            </span>
+      <div className="widget-onboarding-shell">
+        <div
+          className="widget-onboarding"
+          data-tauri-drag-region
+          onMouseDown={(e) => {
+            if (e.button !== 0 || (e.target as HTMLElement).closest("button")) return;
+            void getCurrentWindow().startDragging();
+          }}
+        >
+          <div className="widget-hero" data-tauri-drag-region>
+            <img src={logoUrl} alt="OnlyTrans" className="widget-logo" draggable={false} data-tauri-drag-region />
+            <div className="widget-title" data-tauri-drag-region>OnlyTrans</div>
+            <div className="widget-subtitle" data-tauri-drag-region>框一下，外文原地变中文</div>
+            <div className="widget-status" data-tauri-drag-region>
+              <i className={hasKey ? "dot-ready" : "dot-warn"} />
+              <span>
+                {hasKey
+                  ? `AI 翻译已就绪 · ${settings?.openai_model ?? "OpenAI"}`
+                  : "点下方「配置 AI」填入 Key 即可使用"}
+              </span>
+            </div>
+          </div>
+
+          <div className="widget-pills">
+            <button
+              className="widget-pill primary-pill"
+              onClick={() => void triggerCapture("image_translate")}
+            >
+              <kbd>{settings?.hotkey_image_translate ?? "Alt+I"}</kbd>
+              <span>截图原图翻译</span>
+              <em>试一下</em>
+            </button>
+
+            <button
+              className="widget-pill"
+              onClick={() => setView("text")}
+            >
+              <kbd>{settings?.hotkey_selection_translate ?? "Alt+D"}</kbd>
+              <span>划词悬浮翻译</span>
+              <em>随选随译</em>
+            </button>
+
+            <button
+              className="widget-pill"
+              onClick={() => void triggerCapture("area")}
+            >
+              <kbd>{settings?.hotkey_capture ?? "Alt+1"}</kbd>
+              <span>截图标注 / 贴图</span>
+              <em>试一下</em>
+            </button>
+
+            <button
+              className="widget-pill"
+              onClick={() => void triggerCapture("ocr")}
+            >
+              <kbd>{settings?.hotkey_silent_ocr ?? "Alt+C"}</kbd>
+              <span>静默提取文字</span>
+              <em>试一下</em>
+            </button>
+          </div>
+
+          <div className="widget-actions">
+            <button className="float-btn primary" onClick={() => void handleFinishOnboarding()}>
+              知道了，藏到托盘
+            </button>
+            <button className="float-btn" onClick={() => setView("settings")}>
+              <IconSettings />
+              <span>配置 AI</span>
+            </button>
+            <button className="float-btn" onClick={() => setView("text")}>
+              文字翻译
+            </button>
+          </div>
+
+          <div className="widget-drag-hint" data-tauri-drag-region>
+            按住空白处拖动 · 右键托盘图标随时打开设置 · Esc 隐藏
           </div>
         </div>
-
-        <div className="widget-pills">
-          <button
-            className="widget-pill primary-pill"
-            onClick={() => void triggerCapture("image_translate")}
-          >
-            <kbd>{settings?.hotkey_image_translate ?? "Alt+I"}</kbd>
-            <span>截图原图翻译</span>
-            <em>试一下</em>
-          </button>
-
-          <button
-            className="widget-pill"
-            onClick={() => setView("text")}
-          >
-            <kbd>{settings?.hotkey_selection_translate ?? "Alt+D"}</kbd>
-            <span>划词悬浮翻译</span>
-            <em>随选随译</em>
-          </button>
-
-          <button
-            className="widget-pill"
-            onClick={() => void triggerCapture("area")}
-          >
-            <kbd>{settings?.hotkey_capture ?? "Alt+1"}</kbd>
-            <span>截图标注 / 贴图</span>
-            <em>试一下</em>
-          </button>
-
-          <button
-            className="widget-pill"
-            onClick={() => void triggerCapture("ocr")}
-          >
-            <kbd>{settings?.hotkey_silent_ocr ?? "Alt+C"}</kbd>
-            <span>静默提取文字</span>
-            <em>试一下</em>
-          </button>
-        </div>
-
-        <div className="widget-actions">
-          <button className="float-btn primary" onClick={() => void handleFinishOnboarding()}>
-            知道了，藏到托盘
-          </button>
-          <button className="float-btn" onClick={() => setView("settings")}>
-            <IconSettings />
-            <span>配置 AI</span>
-          </button>
-          <button className="float-btn" onClick={() => setView("text")}>
-            文字翻译
-          </button>
-        </div>
-
-        <div className="widget-drag-hint">按住空白处拖动 · 右键托盘图标随时打开设置 · Esc 隐藏</div>
       </div>
     );
   }
@@ -306,8 +311,9 @@ export function MainWindow() {
     <div className="glass-window">
       <header
         className="glass-top"
+        data-tauri-drag-region
         onMouseDown={(e) => {
-          if ((e.target as HTMLElement).closest("button")) return;
+          if (e.button !== 0 || (e.target as HTMLElement).closest("button")) return;
           void getCurrentWindow().startDragging();
         }}
       >
@@ -499,10 +505,26 @@ export function MainWindow() {
                 </select>
               </label>
             </div>
-            <div className="row">
+            <div className="row font-size-row">
               <button className="btn-ghost btn-sm" disabled={testingConn} onClick={() => void handleTestConnection()}>
                 {testingConn ? "测试中..." : "测试连接"}
               </button>
+              <label className="font-slider-label">
+                <span>原图译文字号：<strong>{settings.overlay_font_size || 15}px</strong></span>
+                <input
+                  type="range"
+                  min={12}
+                  max={24}
+                  step={1}
+                  value={settings.overlay_font_size || 15}
+                  onChange={(e) =>
+                    setSettings({
+                      ...settings,
+                      overlay_font_size: Number(e.target.value),
+                    })
+                  }
+                />
+              </label>
             </div>
           </section>
 

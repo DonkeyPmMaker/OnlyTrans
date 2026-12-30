@@ -27,6 +27,14 @@ export function TranslatedWindow({ imageId }: { imageId: string }) {
   };
 
   useEffect(() => {
+    // Show hidden transparent window ONLY after React mounts and paints 2 frames -> ZERO flash!
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        const win = getCurrentWindow();
+        void win.show().then(() => win.setFocus());
+      });
+    });
+
     void ipc.getTranslatedResult(imageId).then((res) => {
       if (res) setData(res);
     });
@@ -172,10 +180,13 @@ export function TranslatedWindow({ imageId }: { imageId: string }) {
               const [fr, fg, fb, fa] = blk.fg_rgba;
               const boxW = (blk.bbox.width / imgNatural.w) * stageSize.w;
               const boxH = (blk.bbox.height / imgNatural.h) * stageSize.h;
-              const fontSize = computeAutoFitFontSize(blk.dst, boxW, boxH, 10, 34);
-              const isShortLabel = blk.dst.trim().length <= 6 && boxW < boxH * 4.5;
-              const bgSolid = `rgba(${br},${bg},${bb},${Math.min(1, ba / 255 + 0.06)})`;
-              const feather = `0 0 8px 3px rgba(${br},${bg},${bb},0.95)`;
+              const leftPx = (blk.bbox.x / imgNatural.w) * stageSize.w;
+              const userFontSize = Math.max(12, Math.min(26, data.font_size || 15));
+              const fitted = computeAutoFitFontSize(blk.dst, boxW, boxH, userFontSize, 36);
+              const fontSize = Math.max(userFontSize, fitted);
+              const maxAvailW = Math.max(boxW + 100, window.innerWidth - leftPx - 12);
+              const bgSolid = `rgba(${br},${bg},${bb},${Math.min(1, ba / 255 + 0.08)})`;
+              const feather = `0 0 8px 3px rgba(${br},${bg},${bb},0.94)`;
 
               return (
                 <div
@@ -184,14 +195,13 @@ export function TranslatedWindow({ imageId }: { imageId: string }) {
                   style={{
                     left: `${(blk.bbox.x / imgNatural.w) * 100}%`,
                     top: `${(blk.bbox.y / imgNatural.h) * 100}%`,
-                    width: `${(blk.bbox.width / imgNatural.w) * 100}%`,
-                    height: `${(blk.bbox.height / imgNatural.h) * 100}%`,
+                    minWidth: `${(blk.bbox.width / imgNatural.w) * 100}%`,
+                    minHeight: `${(blk.bbox.height / imgNatural.h) * 100}%`,
+                    maxWidth: `${maxAvailW}px`,
                     backgroundColor: bgSolid,
                     boxShadow: feather,
                     color: `rgba(${fr},${fg},${fb},${fa / 255})`,
                     fontSize: `${fontSize}px`,
-                    justifyContent: isShortLabel ? "center" : "flex-start",
-                    textAlign: isShortLabel ? "center" : "left",
                   }}
                   title={`原文: ${blk.src}\n点击复制译文`}
                   onClick={(e) => {
@@ -233,8 +243,9 @@ export function TranslatedWindow({ imageId }: { imageId: string }) {
       <div className="trans-pill-row">
         <div
           className="trans-pill-dock"
+          data-tauri-drag-region
           onMouseDown={(e) => {
-            if ((e.target as HTMLElement).closest("button")) return;
+            if (e.button !== 0 || (e.target as HTMLElement).closest("button")) return;
             void getCurrentWindow().startDragging();
           }}
           title="拖动移动 · Shift+滚轮调透明度 · Esc 关闭"

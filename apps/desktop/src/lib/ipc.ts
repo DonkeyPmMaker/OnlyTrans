@@ -61,6 +61,7 @@ export interface TranslatedImageState {
   status: "loading" | "ready" | "error";
   ocr_text: string;
   translated_blocks: OverlayTranslatedBlock[];
+  font_size: number;
   note: string | null;
 }
 
@@ -68,6 +69,7 @@ export interface AppSettings {
   target_lang: string;
   engine_mode: string;
   onboarding_done: boolean;
+  overlay_font_size: number;
   double_copy_translate: boolean;
   openai_base_url: string;
   openai_model: string;
@@ -93,6 +95,8 @@ export const ipc = {
   captureStart: (mode?: "area" | "image_translate" | "ocr") =>
     invoke<CaptureSessionPayload>("capture_start", { mode }),
   captureCancel: () => invoke<void>("capture_cancel"),
+  getCaptureSession: (frameId: string) =>
+    invoke<CaptureSessionPayload | null>("get_capture_session", { frameId }),
   captureCommit: (
     frameId: string,
     rect: { x: number; y: number; width: number; height: number },

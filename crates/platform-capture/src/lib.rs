@@ -105,6 +105,52 @@ fn monitor_contains_point(m: &xcap::Monitor, cx: i32, cy: i32) -> bool {
     false
 }
 
+/// Capture ALL connected monitors so the user can freely select on any screen.
+pub fn capture_all_monitors() -> Result<Vec<CapturedFrame>> {
+    let monitors = xcap::Monitor::all().context("failed to enumerate monitors")?;
+    if monitors.is_empty() {
+        anyhow::bail!("no monitor found");
+    }
+
+    let mut frames = Vec::with_capacity(monitors.len());
+    for monitor in monitors {
+        let info = MonitorInfo {
+            id: monitor.id(),
+            name: monitor.name().to_string(),
+            x: monitor.x(),
+            y: monitor.y(),
+            width: monitor.width(),
+            height: monitor.height(),
+            scale_factor: monitor.scale_factor(),
+            is_primary: monitor.is_primary(),
+        };
+
+        let Ok(image) = monitor.capture_image() else {
+            continue;
+        };
+
+        let mut bmp_bytes = Vec::new();
+        if DynamicImage::ImageRgba8(image.clone())
+            .write_to(&mut Cursor::new(&mut bmp_bytes), ImageFormat::Bmp)
+            .is_err()
+        {
+            continue;
+        }
+
+        frames.push(CapturedFrame {
+            frame_id: Uuid::new_v4().to_string(),
+            monitor: info,
+            image,
+            png_bytes: bmp_bytes,
+        });
+    }
+
+    if frames.is_empty() {
+        anyhow::bail!("failed to capture any monitor");
+    }
+    Ok(frames)
+}
+
 /// Return metadata of the monitor containing `cursor_pos`, falling back to the primary monitor.
 pub fn monitor_at_point(cursor_pos: Option<(i32, i32)>) -> Result<MonitorInfo> {
     let monitors = xcap::Monitor::all().context("failed to enumerate monitors")?;
