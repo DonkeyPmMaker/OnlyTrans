@@ -53,7 +53,13 @@ pub fn register_hotkeys(app: &AppHandle, settings: &AppSettings) -> Vec<String> 
             match action_owned.as_str() {
                 "selection_translate" => trigger_selection_translate(app_handle),
                 mode => {
-                    let _ = trigger_capture_with_mode(app_handle, mode);
+                    let app_bg = app_handle.clone();
+                    let mode_bg = mode.to_string();
+                    std::thread::spawn(move || {
+                        if let Err(e) = trigger_capture_with_mode(&app_bg, &mode_bg) {
+                            eprintln!("[onlytrans][capture] hotkey `{mode_bg}` failed: {e}");
+                        }
+                    });
                 }
             }
         }) {

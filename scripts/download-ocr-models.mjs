@@ -13,15 +13,23 @@ import path from "node:path";
 const MODELS = [
   {
     name: "det.onnx",
-    url: "https://github.com/RapidAI/RapidOCR/releases/download/v1.1.0/ch_PP-OCRv4_det_infer.onnx",
+    urls: [
+      "https://huggingface.co/SWHL/RapidOCR/resolve/main/PP-OCRv4/ch_PP-OCRv4_det_infer.onnx",
+      "https://hf-mirror.com/SWHL/RapidOCR/resolve/main/PP-OCRv4/ch_PP-OCRv4_det_infer.onnx",
+    ],
   },
   {
     name: "rec.onnx",
-    url: "https://github.com/RapidAI/RapidOCR/releases/download/v1.1.0/ch_PP-OCRv4_rec_infer.onnx",
+    urls: [
+      "https://huggingface.co/SWHL/RapidOCR/resolve/main/PP-OCRv4/ch_PP-OCRv4_rec_infer.onnx",
+      "https://hf-mirror.com/SWHL/RapidOCR/resolve/main/PP-OCRv4/ch_PP-OCRv4_rec_infer.onnx",
+    ],
   },
   {
     name: "ppocr_keys_v1.txt",
-    url: "https://raw.githubusercontent.com/PaddlePaddle/PaddleOCR/release/2.7/ppocr/utils/ppocr_keys_v1.txt",
+    urls: [
+      "https://raw.githubusercontent.com/PaddlePaddle/PaddleOCR/release/2.7/ppocr/utils/ppocr_keys_v1.txt",
+    ],
   },
 ];
 
@@ -49,14 +57,28 @@ for (const item of MODELS) {
     console.log(`[download-ocr-models] already exists, skipping: ${item.name}`);
     continue;
   }
-  console.log(`[download-ocr-models] downloading ${item.name} ...`);
-  const resp = await fetch(item.url);
-  if (!resp.ok) {
-    throw new Error(`Failed to download ${item.url}: HTTP ${resp.status}`);
+  let downloaded = false;
+  let lastErr = null;
+  for (const url of item.urls) {
+    try {
+      console.log(`[download-ocr-models] downloading ${item.name} from ${url} ...`);
+      const resp = await fetch(url);
+      if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status}`);
+      }
+      const buf = Buffer.from(await resp.arrayBuffer());
+      fs.writeFileSync(dest, buf);
+      console.log(`[download-ocr-models] saved ${item.name} (${(buf.length / 1024 / 1024).toFixed(2)} MB)`);
+      downloaded = true;
+      break;
+    } catch (err) {
+      lastErr = err;
+      console.warn(`[download-ocr-models] failed from ${url}: ${err.message}`);
+    }
   }
-  const buf = Buffer.from(await resp.arrayBuffer());
-  fs.writeFileSync(dest, buf);
-  console.log(`[download-ocr-models] saved ${item.name} (${(buf.length / 1024 / 1024).toFixed(2)} MB)`);
+  if (!downloaded) {
+    throw new Error(`Failed to download ${item.name}: ${lastErr?.message ?? "unknown error"}`);
+  }
 }
 
 console.log("[download-ocr-models] done.");
