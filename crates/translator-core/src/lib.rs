@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpenAiCompatConfig {
@@ -51,6 +52,63 @@ pub fn preprocess_identifier(input: &str) -> String {
     out
 }
 
+pub fn is_local_endpoint(base_url: &str) -> bool {
+    let lower = base_url.trim().to_ascii_lowercase();
+    lower.starts_with("http://localhost")
+        || lower.starts_with("http://127.0.0.1")
+        || lower.starts_with("https://localhost")
+        || lower.starts_with("https://127.0.0.1")
+}
+
+fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(timeout_secs))
+        .build()
+        .context("failed to build HTTP client")
+}
+
+/// Verify that the configured OpenAI-compatible endpoint responds to a tiny translation request.
+pub async fn test_openai_connection(cfg: &OpenAiCompatConfig, target_lang: &str) -> Result<String> {
+    let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
+    let body = serde_json::json!({
+        "model": cfg.model,
+        "temperature": 0.0,
+        "max_tokens": 32,
+        "messages": [
+            {
+                "role": "system",
+                "content": format!("Translate the user text into {}. Output only the translation.", target_lang)
+            },
+            { "role": "user", "content": "Hello" }
+        ]
+    });
+
+    let client = build_http_client(15)?;
+    let mut req_builder = client.post(&url).json(&body);
+    if !cfg.api_key.trim().is_empty() {
+        req_builder = req_builder.bearer_auth(&cfg.api_key);
+    }
+
+    let resp = req_builder
+        .send()
+        .await
+        .context("无法连接到翻译接口，请检查 Base URL 或网络")?;
+    let status = resp.status();
+    if !status.is_success() {
+        let err_body = resp.text().await.unwrap_or_default();
+        let snippet: String = err_body.chars().take(180).collect();
+        anyhow::bail!("HTTP {status}: {snippet}");
+    }
+
+    let json: serde_json::Value = resp.json().await.context("接口返回的不是合法 JSON")?;
+    let content = json["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    Ok(content)
+}
+
 /// Stream translation chunks from any OpenAI-compatible chat completions endpoint.
 pub async fn translate_openai_stream<F>(
     cfg: &OpenAiCompatConfig,
@@ -85,16 +143,21 @@ where
         ]
     });
 
-    let client = reqwest::Client::new();
-    let resp = client
-        .post(&url)
-        .bearer_auth(&cfg.api_key)
-        .json(&body)
+    let client = build_http_client(60)?;
+    let mut req_builder = client.post(&url).json(&body);
+    if !cfg.api_key.trim().is_empty() {
+        req_builder = req_builder.bearer_auth(&cfg.api_key);
+    }
+    let resp = req_builder
         .send()
         .await
-        .context("failed to send translation request")?
-        .error_for_status()
-        .context("translation provider returned error status")?;
+        .context("failed to send translation request")?;
+    let status = resp.status();
+    if !status.is_success() {
+        let err_body = resp.text().await.unwrap_or_default();
+        let snippet: String = err_body.chars().take(180).collect();
+        anyhow::bail!("translation provider returned HTTP {status}: {snippet}");
+    }
 
     let mut stream = resp.bytes_stream();
     let mut buffer = String::new();
@@ -155,16 +218,25 @@ pub async fn translate_blocks_batch(
         ]
     });
 
-    let client = reqwest::Client::new();
-    let resp: serde_json::Value = client
-        .post(&url)
-        .bearer_auth(&cfg.api_key)
-        .json(&body)
+    let client = build_http_client(45)?;
+    let mut req_builder = client.post(&url).json(&body);
+    if !cfg.api_key.trim().is_empty() {
+        req_builder = req_builder.bearer_auth(&cfg.api_key);
+    }
+    let raw_resp = req_builder
         .send()
-        .await?
-        .error_for_status()?
+        .await
+        .context("无法连接到批量翻译接口，请检查网络或 Base URL")?;
+    let status = raw_resp.status();
+    if !status.is_success() {
+        let err_body = raw_resp.text().await.unwrap_or_default();
+        let snippet: String = err_body.chars().take(180).collect();
+        anyhow::bail!("HTTP {status}: {snippet}");
+    }
+    let resp: serde_json::Value = raw_resp
         .json()
-        .await?;
+        .await
+        .context("批量翻译响应不是合法 JSON")?;
 
     let content = resp["choices"][0]["message"]["content"]
         .as_str()

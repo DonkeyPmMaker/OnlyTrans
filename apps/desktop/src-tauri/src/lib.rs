@@ -3,31 +3,49 @@ mod tray;
 
 use base64::Engine as _;
 use image::RgbaImage;
-use image_ops::{crop_rgba, decode_qr_codes, encode_png, sample_block_style, Rect};
+use image_ops::{crop_rgba, decode_qr_codes, encode_bmp, encode_png, sample_block_style, Rect};
 use ocr_engine::{BBox, OcrWorkerClient};
-use platform_capture::{capture_primary_monitor, list_visible_windows, MonitorInfo, WindowInfo};
+use platform_capture::{
+    capture_all_monitors, list_visible_windows, monitor_at_point, MonitorInfo, WindowInfo,
+};
 use platform_selection::{get_selected_text, write_clipboard_rgba, write_clipboard_text};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use storage::{get_secret, load_settings, persist_settings, set_secret, AppSettings};
+use storage::{
+    get_secret, load_settings, persist_settings, save_exported_png, set_secret, AppSettings,
+};
 use tauri::{
     AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
 use translator_core::{
-    translate_blocks_batch, translate_openai_stream, BatchBlockInput, OpenAiCompatConfig,
-    TranslateRequest,
+    is_local_endpoint, test_openai_connection, translate_blocks_batch, translate_openai_stream,
+    BatchBlockInput, OpenAiCompatConfig, TranslateRequest,
 };
 use uuid::Uuid;
 
 struct CachedImage {
     rgba: RgbaImage,
-    png: Vec<u8>,
+    bytes: Vec<u8>,
+    mime: &'static str,
+    monitor: Option<MonitorInfo>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct TranslatedImageState {
+    image_id: String,
+    status: String, // "loading" | "ready" | "error"
+    ocr_text: String,
+    translated_blocks: Vec<OverlayTranslatedBlock>,
+    font_size: u32,
+    note: Option<String>,
 }
 
 pub(crate) struct AppState {
     frames: Mutex<HashMap<String, CachedImage>>,
+    capture_sessions: Mutex<HashMap<String, CaptureSessionPayload>>,
+    translated_results: Mutex<HashMap<String, TranslatedImageState>>,
     ocr_client: Mutex<Option<OcrWorkerClient>>,
     settings: Mutex<AppSettings>,
 }
@@ -36,6 +54,8 @@ impl AppState {
     fn new() -> Self {
         Self {
             frames: Mutex::new(HashMap::new()),
+            capture_sessions: Mutex::new(HashMap::new()),
+            translated_results: Mutex::new(HashMap::new()),
             ocr_client: Mutex::new(None),
             settings: Mutex::new(load_settings()),
         }
@@ -90,9 +110,84 @@ struct TranslateChunkEvent {
 }
 
 #[derive(Debug, Clone, Serialize)]
-struct SelectionEventPayload {
+struct CaptureProcessingPayload {
+    action: String,
+    message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct CaptureWindowsPayload {
+    frame_id: String,
+    windows: Vec<WindowInfo>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct SelectionOpenPayload {
     text: String,
-    auto_translate: bool,
+    target_lang: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ToastPayload {
+    kind: String, // "info" | "success" | "warn" | "error"
+    message: String,
+    action_label: Option<String>,
+    action_view: Option<String>,
+}
+
+fn show_top_toast(
+    app: &AppHandle,
+    monitor: Option<&MonitorInfo>,
+    kind: &str,
+    message: impl Into<String>,
+    action_label: Option<&str>,
+    action_view: Option<&str>,
+) {
+    if let Some(toast_win) = app.get_webview_window("toast") {
+        let toast_w_logical = 520.0;
+        let toast_h_logical = 64.0;
+        if let Some(mon) = monitor {
+            let scale = if mon.scale_factor > 0.0 {
+                mon.scale_factor as f64
+            } else {
+                1.0
+            };
+            #[cfg(target_os = "windows")]
+            {
+                let phys_w = (toast_w_logical * scale).round() as i32;
+                let phys_h = (toast_h_logical * scale).round() as i32;
+                let phys_x = mon.x + ((mon.width as i32 - phys_w) / 2);
+                let phys_y = mon.y + (24.0 * scale).round() as i32;
+                let _ = toast_win.set_position(tauri::PhysicalPosition::new(phys_x, phys_y));
+                let _ = toast_win.set_size(tauri::PhysicalSize::new(phys_w as u32, phys_h as u32));
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let pos_x = (mon.x as f64) + ((mon.width as f64 - toast_w_logical) / 2.0);
+                let pos_y = (mon.y as f64) + 28.0;
+                let _ = toast_win.set_position(tauri::LogicalPosition::new(pos_x, pos_y));
+            }
+        }
+        let payload = ToastPayload {
+            kind: kind.to_string(),
+            message: message.into(),
+            action_label: action_label.map(|s| s.to_string()),
+            action_view: action_view.map(|s| s.to_string()),
+        };
+        let _ = toast_win.emit("toast://show", &payload);
+        let _ = toast_win.show();
+    }
+}
+
+fn decode_png_data_url(b64: &str) -> Result<(RgbaImage, Vec<u8>), String> {
+    let raw_b64 = b64.split_once(',').map(|(_, data)| data).unwrap_or(b64);
+    let png_bytes = base64::engine::general_purpose::STANDARD
+        .decode(raw_b64)
+        .map_err(|e| format!("invalid PNG base64: {e}"))?;
+    let rgba = image::load_from_memory(&png_bytes)
+        .map_err(|e| format!("failed to decode PNG: {e}"))?
+        .to_rgba8();
+    Ok((rgba, png_bytes))
 }
 
 fn locate_ocr_worker() -> Option<PathBuf> {
@@ -118,89 +213,263 @@ fn locate_ocr_worker() -> Option<PathBuf> {
     None
 }
 
+fn hide_all_overlays(app: &AppHandle) -> bool {
+    let mut hid_any = false;
+    for (label, win) in app.webview_windows() {
+        if label == "overlay" || label.starts_with("overlay-") {
+            if win.is_visible().unwrap_or(false) {
+                let _ = win.hide();
+                hid_any = true;
+            }
+            let _ = win.emit("capture://clear", ());
+        }
+    }
+    hid_any
+}
+
 pub(crate) fn trigger_capture_with_mode(
     app: &AppHandle,
     mode: &str,
 ) -> Result<CaptureSessionPayload, String> {
     let state = app.state::<Arc<AppState>>();
-    let frame = capture_primary_monitor().map_err(|e| e.to_string())?;
-    let windows = list_visible_windows().unwrap_or_default();
-    let img_w = frame.image.width();
-    let img_h = frame.image.height();
-    let frame_id = frame.frame_id.clone();
-
-    {
-        let mut map = state.frames.lock().map_err(|e| e.to_string())?;
-        if map.len() > 8 {
-            map.clear();
+    // Guard against re-entrant capture: hide any visible overlays or toast before grabbing screens.
+    let mut hid_ui = hide_all_overlays(app);
+    if let Some(tw) = app.get_webview_window("toast") {
+        if tw.is_visible().unwrap_or(false) {
+            let _ = tw.hide();
+            hid_ui = true;
         }
-        map.insert(
-            frame_id.clone(),
-            CachedImage {
-                rgba: frame.image,
-                png: frame.png_bytes,
-            },
-        );
+    }
+    if hid_ui {
+        std::thread::sleep(std::time::Duration::from_millis(35));
     }
 
-    let payload = CaptureSessionPayload {
-        frame_id,
-        mode: mode.to_string(),
-        monitor: frame.monitor.clone(),
-        windows,
-        image_width: img_w,
-        image_height: img_h,
-    };
+    let frames = capture_all_monitors().map_err(|e| e.to_string())?;
+    let mut first_payload: Option<CaptureSessionPayload> = None;
+    let mut monitor_targets: Vec<(String, String, MonitorInfo)> = Vec::new();
 
-    if let Some(overlay) = app.get_webview_window("overlay") {
-        #[cfg(target_os = "windows")]
+    for (idx, frame) in frames.into_iter().enumerate() {
+        let img_w = frame.image.width();
+        let img_h = frame.image.height();
+        let frame_id = frame.frame_id.clone();
+
         {
-            let _ = overlay.set_position(tauri::PhysicalPosition::new(
-                frame.monitor.x,
-                frame.monitor.y,
-            ));
-            let _ = overlay.set_size(tauri::PhysicalSize::new(
-                frame.monitor.width,
-                frame.monitor.height,
-            ));
+            let mut map = state.frames.lock().map_err(|e| e.to_string())?;
+            if map.len() > 16 {
+                map.clear();
+            }
+            map.insert(
+                frame_id.clone(),
+                CachedImage {
+                    rgba: frame.image,
+                    bytes: frame.png_bytes,
+                    mime: "image/bmp",
+                    monitor: Some(frame.monitor.clone()),
+                },
+            );
         }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = overlay.set_position(tauri::LogicalPosition::new(
-                frame.monitor.x as f64,
-                frame.monitor.y as f64,
-            ));
-            let _ = overlay.set_size(tauri::LogicalSize::new(
-                frame.monitor.width as f64,
-                frame.monitor.height as f64,
-            ));
+
+        let payload = CaptureSessionPayload {
+            frame_id: frame_id.clone(),
+            mode: mode.to_string(),
+            monitor: frame.monitor.clone(),
+            windows: Vec::new(),
+            image_width: img_w,
+            image_height: img_h,
+        };
+
+        if let Ok(mut sessions) = state.capture_sessions.lock() {
+            if sessions.len() > 16 {
+                sessions.clear();
+            }
+            sessions.insert(frame_id.clone(), payload.clone());
         }
-        let _ = overlay.emit("capture://ready", &payload);
-        let _ = overlay.show();
-        let _ = overlay.set_focus();
+
+        let label = if idx == 0 {
+            "overlay".to_string()
+        } else {
+            format!("overlay-{idx}")
+        };
+
+        let existing = app.get_webview_window(&label);
+        let overlay = if let Some(win) = existing {
+            Some(win)
+        } else {
+            let url = format!("index.html?window=overlay&frameId={frame_id}");
+            WebviewWindowBuilder::new(app, &label, WebviewUrl::App(url.into()))
+                .title("OnlyTrans Capture")
+                .decorations(false)
+                .transparent(true)
+                .shadow(false)
+                .always_on_top(true)
+                .skip_taskbar(true)
+                .visible(false)
+                .build()
+                .ok()
+        };
+
+        if let Some(ov) = overlay {
+            #[cfg(target_os = "windows")]
+            {
+                let _ = ov.set_position(tauri::PhysicalPosition::new(
+                    frame.monitor.x,
+                    frame.monitor.y,
+                ));
+                let _ = ov.set_size(tauri::PhysicalSize::new(
+                    frame.monitor.width,
+                    frame.monitor.height,
+                ));
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = ov.set_position(tauri::LogicalPosition::new(
+                    frame.monitor.x as f64,
+                    frame.monitor.y as f64,
+                ));
+                let _ = ov.set_size(tauri::LogicalSize::new(
+                    frame.monitor.width as f64,
+                    frame.monitor.height as f64,
+                ));
+            }
+            let _ = ov.emit("capture://ready", &payload);
+            monitor_targets.push((label, frame_id, frame.monitor.clone()));
+        }
+
+        if first_payload.is_none() {
+            first_payload = Some(payload);
+        }
     }
 
-    Ok(payload)
+    // Asynchronously enumerate visible windows across all captured monitors for snap-to-window
+    let app_bg = app.clone();
+    std::thread::spawn(move || {
+        if let Ok(all_wins) = list_visible_windows() {
+            for (label, bg_frame_id, mon_bounds) in monitor_targets {
+                let mon_x1 = mon_bounds.x.saturating_add(mon_bounds.width as i32);
+                let mon_y1 = mon_bounds.y.saturating_add(mon_bounds.height as i32);
+                let filtered: Vec<WindowInfo> = all_wins
+                    .iter()
+                    .filter(|w| {
+                        let title_l = w.title.to_ascii_lowercase();
+                        let app_l = w.app_name.to_ascii_lowercase();
+                        if title_l.contains("onlytrans") || app_l.contains("onlytrans") {
+                            return false;
+                        }
+                        let wx1 = w.x.saturating_add(w.width as i32);
+                        let wy1 = w.y.saturating_add(w.height as i32);
+                        wx1 > mon_bounds.x && w.x < mon_x1 && wy1 > mon_bounds.y && w.y < mon_y1
+                    })
+                    .cloned()
+                    .collect();
+                if let Some(ov) = app_bg.get_webview_window(&label) {
+                    let _ = ov.emit(
+                        "capture://windows",
+                        CaptureWindowsPayload {
+                            frame_id: bg_frame_id,
+                            windows: filtered,
+                        },
+                    );
+                }
+            }
+        }
+    });
+
+    first_payload.ok_or_else(|| "failed to capture any monitor".to_string())
 }
 
 pub(crate) fn trigger_selection_translate(app: &AppHandle) {
     let app_clone = app.clone();
+    let cursor_pos = app
+        .cursor_position()
+        .ok()
+        .map(|p| (p.x.round() as i32, p.y.round() as i32));
+
     std::thread::spawn(move || {
-        if let Ok(res) = get_selected_text() {
-            if !res.text.trim().is_empty() {
-                let _ = app_clone.emit(
-                    "selection://captured",
-                    SelectionEventPayload {
-                        text: res.text,
-                        auto_translate: true,
-                    },
+        let mon = monitor_at_point(cursor_pos).ok();
+        let selected = match get_selected_text() {
+            Ok(res) if !res.text.trim().is_empty() => res.text.trim().to_string(),
+            _ => {
+                show_top_toast(
+                    &app_clone,
+                    mon.as_ref(),
+                    "info",
+                    "未检测到选中文字（请先划选文本再按划词快捷键）",
+                    None,
+                    None,
                 );
-                if let Some(w) = app_clone.get_webview_window("main") {
-                    let _ = w.show();
-                    let _ = w.unminimize();
-                    let _ = w.set_focus();
+                return;
+            }
+        };
+
+        let state = app_clone.state::<Arc<AppState>>();
+        let settings = state
+            .settings
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default();
+        let api_key = get_secret("openai_compat").ok().flatten().unwrap_or_default();
+        if api_key.trim().is_empty() && !is_local_endpoint(&settings.openai_base_url) {
+            show_top_toast(
+                &app_clone,
+                mon.as_ref(),
+                "warn",
+                "尚未配置 AI API Key，请先配置",
+                Some("去设置"),
+                Some("settings"),
+            );
+            return;
+        }
+
+        if let Some(sel_win) = app_clone.get_webview_window("selection") {
+            let card_w_logical = 400.0;
+            let card_h_logical = 260.0;
+            if let Some(m) = &mon {
+                let scale = if m.scale_factor > 0.0 {
+                    m.scale_factor as f64
+                } else {
+                    1.0
+                };
+                #[cfg(target_os = "windows")]
+                {
+                    let phys_w = (card_w_logical * scale).round() as i32;
+                    let phys_h = (card_h_logical * scale).round() as i32;
+                    let taskbar_margin = (56.0 * scale).round() as i32;
+                    let (cx, cy) = cursor_pos.unwrap_or((
+                        m.x + (m.width as i32) / 2,
+                        m.y + (m.height as i32) / 2,
+                    ));
+                    let desired_x = cx + (14.0 * scale).round() as i32;
+                    let desired_y = cy + (18.0 * scale).round() as i32;
+                    let max_x = (m.x + m.width as i32 - phys_w - 12).max(m.x + 8);
+                    let max_y = (m.y + m.height as i32 - phys_h - taskbar_margin).max(m.y + 8);
+                    let final_x = desired_x.clamp(m.x + 8, max_x);
+                    let final_y = desired_y.clamp(m.y + 8, max_y);
+                    // Move to target monitor FIRST so Windows applies target monitor DPI, then set size
+                    let _ = sel_win.set_position(tauri::PhysicalPosition::new(final_x, final_y));
+                    let _ = sel_win.set_size(tauri::PhysicalSize::new(phys_w as u32, phys_h as u32));
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    let (cx, cy) = cursor_pos.unwrap_or((
+                        m.x + (m.width as i32) / 2,
+                        m.y + (m.height as i32) / 2,
+                    ));
+                    let pos_x = ((cx as f64) / scale + 14.0)
+                        .clamp(m.x as f64 + 8.0, (m.x as f64 + m.width as f64 - card_w_logical - 12.0).max(8.0));
+                    let pos_y = ((cy as f64) / scale + 18.0)
+                        .clamp(m.y as f64 + 8.0, (m.y as f64 + m.height as f64 - card_h_logical - 56.0).max(8.0));
+                    let _ = sel_win.set_position(tauri::LogicalPosition::new(pos_x, pos_y));
                 }
             }
+            let _ = sel_win.emit(
+                "selection://open",
+                SelectionOpenPayload {
+                    text: selected,
+                    target_lang: settings.target_lang,
+                },
+            );
+            let _ = sel_win.show();
+            let _ = sel_win.set_focus();
         }
     });
 }
@@ -212,10 +481,17 @@ fn capture_start(app: AppHandle, mode: Option<String>) -> Result<CaptureSessionP
 
 #[tauri::command]
 fn capture_cancel(app: AppHandle) -> Result<(), String> {
-    if let Some(overlay) = app.get_webview_window("overlay") {
-        let _ = overlay.hide();
-    }
+    hide_all_overlays(&app);
     Ok(())
+}
+
+#[tauri::command]
+fn get_capture_session(
+    state: tauri::State<'_, Arc<AppState>>,
+    frame_id: String,
+) -> Result<Option<CaptureSessionPayload>, String> {
+    let sessions = state.capture_sessions.lock().map_err(|e| e.to_string())?;
+    Ok(sessions.get(&frame_id).cloned())
 }
 
 #[tauri::command]
@@ -224,28 +500,25 @@ async fn capture_commit(
     state: tauri::State<'_, Arc<AppState>>,
     req: CommitRequest,
 ) -> Result<CommitResponse, String> {
-    if let Some(overlay) = app.get_webview_window("overlay") {
-        let _ = overlay.hide();
-    }
+    hide_all_overlays(&app);
+
+    let source_monitor = {
+        state
+            .frames
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&req.frame_id).and_then(|f| f.monitor.clone()))
+    };
 
     // If the user drew vector annotations (arrow/rect/text/mosaic) and is copying or pinning,
     // use the 1:1 physical-pixel composited PNG from the frontend canvas.
-    let (cropped, png) = if let Some(b64) = req
+    let (cropped, img_bytes, img_mime) = if let Some(b64) = req
         .annotated_png_base64
         .as_deref()
         .filter(|s| !s.is_empty() && matches!(req.action.as_str(), "copy" | "pin"))
     {
-        let raw_b64 = b64
-            .split_once(',')
-            .map(|(_, data)| data)
-            .unwrap_or(b64);
-        let png_bytes = base64::engine::general_purpose::STANDARD
-            .decode(raw_b64)
-            .map_err(|e| format!("invalid annotated PNG base64: {e}"))?;
-        let rgba = image::load_from_memory(&png_bytes)
-            .map_err(|e| format!("failed to decode annotated PNG: {e}"))?
-            .to_rgba8();
-        (rgba, png_bytes)
+        let (rgba, png_bytes) = decode_png_data_url(b64)?;
+        (rgba, png_bytes, "image/png")
     } else {
         let rgba = {
             let map = state.frames.lock().map_err(|e| e.to_string())?;
@@ -254,12 +527,16 @@ async fn capture_commit(
                 .ok_or_else(|| "captured frame expired".to_string())?;
             crop_rgba(&frame.rgba, req.rect).map_err(|e| e.to_string())?
         };
-        let png_bytes = encode_png(&rgba).map_err(|e| e.to_string())?;
-        (rgba, png_bytes)
+        let bmp_bytes = encode_bmp(&rgba).map_err(|e| e.to_string())?;
+        (rgba, bmp_bytes, "image/bmp")
     };
 
     let image_id = Uuid::new_v4().to_string();
-    let qr_codes = decode_qr_codes(&cropped).unwrap_or_default();
+    let qr_codes = if matches!(req.action.as_str(), "ocr" | "translate") {
+        decode_qr_codes(&cropped).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
 
     {
         let mut map = state.frames.lock().map_err(|e| e.to_string())?;
@@ -267,7 +544,9 @@ async fn capture_commit(
             image_id.clone(),
             CachedImage {
                 rgba: cropped.clone(),
-                png: png.clone(),
+                bytes: img_bytes.clone(),
+                mime: img_mime,
+                monitor: source_monitor.clone(),
             },
         );
     }
@@ -280,6 +559,14 @@ async fn capture_commit(
                 cropped.as_raw(),
             )
             .map_err(|e| e.to_string())?;
+            show_top_toast(
+                &app,
+                source_monitor.as_ref(),
+                "success",
+                "已复制截图到剪贴板",
+                None,
+                None,
+            );
             let resp = CommitResponse {
                 image_id,
                 action: req.action,
@@ -294,16 +581,43 @@ async fn capture_commit(
         "pin" => {
             let label = format!("pin-{}", &image_id[..8]);
             let url = format!("index.html?window=pin&imageId={image_id}");
-            let w = (cropped.width() as f64 / 2.0).clamp(160.0, 960.0);
-            let h = (cropped.height() as f64 / 2.0).clamp(120.0, 720.0);
-            WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(url.into()))
+            let scale = source_monitor
+                .as_ref()
+                .map(|m| if m.scale_factor > 0.0 { m.scale_factor as f64 } else { 1.0 })
+                .unwrap_or(1.0);
+            let w = ((cropped.width() as f64) / scale).clamp(160.0, 1280.0);
+            let h = ((cropped.height() as f64) / scale).clamp(100.0, 900.0);
+            let win = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(url.into()))
                 .title("OnlyTrans Pin")
                 .inner_size(w, h)
                 .decorations(false)
+                .transparent(true)
+                .shadow(false)
                 .always_on_top(true)
                 .skip_taskbar(true)
+                .visible(false)
                 .build()
                 .map_err(|e| e.to_string())?;
+
+            if let Some(mon) = &source_monitor {
+                #[cfg(target_os = "windows")]
+                {
+                    let phys_x = mon.x.saturating_add(req.rect.x as i32);
+                    let phys_y = mon.y.saturating_add(req.rect.y as i32);
+                    let phys_w = cropped.width().clamp(160, 1600);
+                    let phys_h = cropped.height().clamp(100, 1080);
+                    // Move to target monitor FIRST so Windows applies target monitor DPI, then set size
+                    let _ = win.set_position(tauri::PhysicalPosition::new(phys_x, phys_y));
+                    let _ = win.set_size(tauri::PhysicalSize::new(phys_w, phys_h));
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    let pos_x = (mon.x as f64) + (req.rect.x as f64 / scale);
+                    let pos_y = (mon.y as f64) + (req.rect.y as f64 / scale);
+                    let _ = win.set_position(tauri::LogicalPosition::new(pos_x, pos_y));
+                }
+            }
+            // PinWindow shows itself after image loads + double rAF for zero flash.
 
             Ok(CommitResponse {
                 image_id,
@@ -315,8 +629,147 @@ async fn capture_commit(
             })
         }
         "ocr" | "translate" | "image_translate" => {
-            let tmp_path = std::env::temp_dir().join(format!("onlytrans_{image_id}.png"));
-            std::fs::write(&tmp_path, &png).map_err(|e| e.to_string())?;
+            let settings = state.settings.lock().map_err(|e| e.to_string())?.clone();
+            let api_key = get_secret("openai_compat").ok().flatten().unwrap_or_default();
+
+            // If user triggered image_translate without configuring an AI API key, show a clean top-center
+            // system toast with a 1-click "去设置" button instead of opening a translation widget!
+            if req.action == "image_translate"
+                && api_key.trim().is_empty()
+                && !is_local_endpoint(&settings.openai_base_url)
+            {
+                show_top_toast(
+                    &app,
+                    source_monitor.as_ref(),
+                    "warn",
+                    "尚未配置 AI API Key，请先配置",
+                    Some("去设置"),
+                    Some("settings"),
+                );
+                return Ok(CommitResponse {
+                    image_id,
+                    action: req.action,
+                    ocr_text: None,
+                    qr_codes,
+                    translated_blocks: Vec::new(),
+                    note: Some("尚未配置 AI API Key".into()),
+                });
+            }
+
+            // For image_translate, open a frameless transparent widget right over the selected area
+            let font_size = settings.overlay_font_size.clamp(12, 26);
+            let trans_win_label = if req.action == "image_translate" {
+                let initial_state = TranslatedImageState {
+                    image_id: image_id.clone(),
+                    status: "loading".into(),
+                    ocr_text: String::new(),
+                    translated_blocks: Vec::new(),
+                    font_size,
+                    note: Some("正在识别并翻译...".into()),
+                };
+                if let Ok(mut results) = state.translated_results.lock() {
+                    if results.len() > 16 {
+                        results.clear();
+                    }
+                    results.insert(image_id.clone(), initial_state);
+                }
+
+                let label = format!("trans-{}", &image_id[..8]);
+                let url = format!("index.html?window=translated&imageId={image_id}");
+                let scale = source_monitor
+                    .as_ref()
+                    .map(|m| if m.scale_factor > 0.0 { m.scale_factor as f64 } else { 1.0 })
+                    .unwrap_or(1.0);
+                // Give generous transparent breathing room (right + bottom) so expanded Chinese translations
+                // never clip at the edge, plus 46px below for the floating glass pill!
+                let extra_w_logical = 120.0;
+                let extra_h_logical = 64.0;
+                let init_w = ((req.rect.width as f64) / scale + extra_w_logical).clamp(320.0, 1280.0);
+                let init_h = ((req.rect.height as f64) / scale + extra_h_logical).clamp(130.0, 860.0);
+
+                // Create hidden shadowless transparent widget -> move to target monitor -> set exact physical size.
+                // TranslatedWindow shows itself AFTER React paints transparent DOM -> ZERO flash!
+                if let Ok(win) = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(url.into()))
+                    .title("OnlyTrans 译图")
+                    .inner_size(init_w, init_h)
+                    .decorations(false)
+                    .transparent(true)
+                    .shadow(false)
+                    .resizable(false)
+                    .always_on_top(true)
+                    .skip_taskbar(true)
+                    .visible(false)
+                    .build()
+                {
+                    if let Some(mon) = &source_monitor {
+                        #[cfg(target_os = "windows")]
+                        {
+                            let extra_w_phys = (extra_w_logical * scale).round() as u32;
+                            let extra_h_phys = (extra_h_logical * scale).round() as u32;
+                            let min_w_phys = (320.0 * scale).round() as u32;
+                            let max_w_phys = (mon.width.saturating_sub(24)).max(min_w_phys);
+                            let max_h_phys = (mon.height.saturating_sub(24)).max(160);
+                            let phys_w = req.rect.width.saturating_add(extra_w_phys).clamp(min_w_phys, max_w_phys);
+                            let phys_h = req.rect.height.saturating_add(extra_h_phys).clamp(130, max_h_phys);
+                            let phys_x = mon
+                                .x
+                                .saturating_add(req.rect.x as i32)
+                                .clamp(mon.x + 4, (mon.x + (mon.width as i32) - (phys_w as i32) - 4).max(mon.x + 4));
+                            let phys_y = mon
+                                .y
+                                .saturating_add(req.rect.y as i32)
+                                .clamp(mon.y + 4, (mon.y + (mon.height as i32) - (phys_h as i32) - 4).max(mon.y + 4));
+                            // IMPORTANT: set_position BEFORE set_size so WM_DPICHANGED fires first!
+                            let _ = win.set_position(tauri::PhysicalPosition::new(phys_x, phys_y));
+                            let _ = win.set_size(tauri::PhysicalSize::new(phys_w, phys_h));
+                        }
+                        #[cfg(not(target_os = "windows"))]
+                        {
+                            let pos_x = (mon.x as f64) + (req.rect.x as f64 / scale);
+                            let pos_y = (mon.y as f64) + (req.rect.y as f64 / scale);
+                            let _ = win.set_position(tauri::LogicalPosition::new(pos_x, pos_y));
+                        }
+                    }
+                }
+                Some(label)
+            } else {
+                if req.action == "translate" {
+                    let _ = app.emit(
+                        "capture://processing",
+                        CaptureProcessingPayload {
+                            action: req.action.clone(),
+                            message: "正在识别选区文字...".into(),
+                        },
+                    );
+                    tray::open_main_view(&app, "text");
+                }
+                None
+            };
+
+            // Upscale + pad tiny crops so Windows.Media.Ocr accurately detects single-line / small UI text
+            let (ocr_bytes, ocr_ext, ocr_scale, ocr_pad) = if cropped.width() < 260 || cropped.height() < 90 {
+                let scale: u32 = 2;
+                let pad: u32 = 20;
+                let up_w = cropped.width() * scale;
+                let up_h = cropped.height() * scale;
+                let resized = image::imageops::resize(
+                    &cropped,
+                    up_w,
+                    up_h,
+                    image::imageops::FilterType::CatmullRom,
+                );
+                let bg_px = *cropped.get_pixel(0, 0);
+                let mut canvas = RgbaImage::from_pixel(up_w + pad * 2, up_h + pad * 2, bg_px);
+                image::imageops::overlay(&mut canvas, &resized, pad as i64, pad as i64);
+                let bytes = encode_bmp(&canvas).map_err(|e| e.to_string())?;
+                (bytes, "bmp", scale as f32, pad as f32)
+            } else {
+                let ext = if img_mime == "image/bmp" { "bmp" } else { "png" };
+                (img_bytes.clone(), ext, 1.0f32, 0.0f32)
+            };
+
+            let tmp_path = std::env::temp_dir().join(format!("onlytrans_{image_id}.{ocr_ext}"));
+            std::fs::write(&tmp_path, &ocr_bytes).map_err(|e| e.to_string())?;
 
             let ocr_result = {
                 let mut guard = state.ocr_client.lock().map_err(|e| e.to_string())?;
@@ -333,10 +786,65 @@ async fn capture_commit(
                     .map_err(|e| e.to_string())
             };
             let _ = std::fs::remove_file(&tmp_path);
-            let ocr_result = ocr_result?;
+            let mut ocr_result = match ocr_result {
+                Ok(res) => res,
+                Err(e) => {
+                    if let Some(label) = &trans_win_label {
+                        if let Some(w) = app.get_webview_window(label) {
+                            let _ = w.close();
+                        }
+                    }
+                    show_top_toast(
+                        &app,
+                        source_monitor.as_ref(),
+                        "error",
+                        format!("文字识别失败：{e}"),
+                        None,
+                        None,
+                    );
+                    return Err(e);
+                }
+            };
+
+            // Map upscaled/padded OCR coordinates back to the original cropped image space
+            if ocr_scale > 1.0 || ocr_pad > 0.0 {
+                let max_w = cropped.width() as f32;
+                let max_h = cropped.height() as f32;
+                let remap = |b: &mut ocr_engine::OcrBlock| {
+                    b.bbox.x = ((b.bbox.x - ocr_pad) / ocr_scale).clamp(0.0, max_w);
+                    b.bbox.y = ((b.bbox.y - ocr_pad) / ocr_scale).clamp(0.0, max_h);
+                    b.bbox.width = (b.bbox.width / ocr_scale).clamp(1.0, (max_w - b.bbox.x).max(1.0));
+                    b.bbox.height = (b.bbox.height / ocr_scale).clamp(1.0, (max_h - b.bbox.y).max(1.0));
+                };
+                for b in &mut ocr_result.blocks {
+                    remap(b);
+                }
+                for b in &mut ocr_result.merged_blocks {
+                    remap(b);
+                }
+            }
 
             if req.action == "ocr" {
-                let _ = write_clipboard_text(&ocr_result.full_text);
+                if ocr_result.full_text.trim().is_empty() {
+                    show_top_toast(
+                        &app,
+                        source_monitor.as_ref(),
+                        "warn",
+                        "未在选区内识别到文字",
+                        None,
+                        None,
+                    );
+                } else {
+                    let _ = write_clipboard_text(&ocr_result.full_text);
+                    show_top_toast(
+                        &app,
+                        source_monitor.as_ref(),
+                        "success",
+                        "已识别文字并复制到剪贴板",
+                        None,
+                        None,
+                    );
+                }
                 let resp = CommitResponse {
                     image_id,
                     action: req.action,
@@ -359,18 +867,44 @@ async fn capture_commit(
                     note: None,
                 };
                 let _ = app.emit("capture://result", &resp);
-                if let Some(main_win) = app.get_webview_window("main") {
-                    let _ = main_win.show();
-                    let _ = main_win.set_focus();
-                }
+                tray::open_main_view(&app, "text");
                 return Ok(resp);
             }
 
-            let settings = state.settings.lock().map_err(|e| e.to_string())?.clone();
-            let api_key = get_secret("openai_compat").ok().flatten().unwrap_or_default();
+            // Use tight line-level OCR blocks for visual in-place replacement so we don't cover
+            // unrelated UI icons, margins, or whitespace with giant merged rectangles!
+            let visual_blocks = if ocr_result.blocks.is_empty() {
+                ocr_result.merged_blocks
+            } else {
+                ocr_result.blocks
+            };
 
-            let mut styles = Vec::with_capacity(ocr_result.merged_blocks.len());
-            for blk in &ocr_result.merged_blocks {
+            if visual_blocks.is_empty() {
+                if let Some(label) = &trans_win_label {
+                    if let Some(w) = app.get_webview_window(label) {
+                        let _ = w.close();
+                    }
+                }
+                show_top_toast(
+                    &app,
+                    source_monitor.as_ref(),
+                    "warn",
+                    "未在选区内识别到文字",
+                    None,
+                    None,
+                );
+                return Ok(CommitResponse {
+                    image_id,
+                    action: req.action,
+                    ocr_text: Some(String::new()),
+                    qr_codes,
+                    translated_blocks: Vec::new(),
+                    note: Some("未在选区内识别到文字".into()),
+                });
+            }
+
+            let mut styles = Vec::with_capacity(visual_blocks.len());
+            for blk in &visual_blocks {
                 let r = Rect {
                     x: blk.bbox.x.max(0.0) as u32,
                     y: blk.bbox.y.max(0.0) as u32,
@@ -381,41 +915,47 @@ async fn capture_commit(
             }
 
             let mut translated_map: HashMap<String, String> = HashMap::new();
-            let mut note = None;
+            let inputs: Vec<BatchBlockInput> = visual_blocks
+                .iter()
+                .map(|b| BatchBlockInput {
+                    id: b.id.clone(),
+                    text: b.text.clone(),
+                })
+                .collect();
 
-            if api_key.trim().is_empty() {
-                note = Some(
-                    "未配置 API Key：当前展示 OCR 块与背景采样预览，配置后将自动覆盖译文".into(),
-                );
-            } else {
-                let inputs: Vec<BatchBlockInput> = ocr_result
-                    .merged_blocks
-                    .iter()
-                    .map(|b| BatchBlockInput {
-                        id: b.id.clone(),
-                        text: b.text.clone(),
-                    })
-                    .collect();
-                let cfg = OpenAiCompatConfig {
-                    provider_id: "openai_compat".into(),
-                    base_url: settings.openai_base_url,
-                    api_key,
-                    model: settings.openai_model,
-                };
-                match translate_blocks_batch(&cfg, &inputs, &settings.target_lang).await {
-                    Ok(outputs) => {
-                        for item in outputs {
-                            translated_map.insert(item.id, item.translated);
-                        }
+            let cfg = OpenAiCompatConfig {
+                provider_id: "openai_compat".into(),
+                base_url: settings.openai_base_url,
+                api_key,
+                model: settings.openai_model,
+            };
+            if let Err(e) = translate_blocks_batch(&cfg, &inputs, &settings.target_lang)
+                .await
+                .map(|outputs| {
+                    for item in outputs {
+                        translated_map.insert(item.id, item.translated);
                     }
-                    Err(e) => {
-                        note = Some(format!("批量翻译失败，回退显示 OCR 原文：{e}"));
+                })
+            {
+                if let Some(label) = &trans_win_label {
+                    if let Some(w) = app.get_webview_window(label) {
+                        let _ = w.close();
                     }
                 }
+                show_top_toast(
+                    &app,
+                    source_monitor.as_ref(),
+                    "error",
+                    format!("AI 翻译失败：{e}"),
+                    Some("检查设置"),
+                    Some("settings"),
+                );
+                return Err(e.to_string());
             }
 
-            let translated_blocks: Vec<OverlayTranslatedBlock> = ocr_result
-                .merged_blocks
+            let note: Option<String> = None;
+
+            let translated_blocks: Vec<OverlayTranslatedBlock> = visual_blocks
                 .into_iter()
                 .zip(styles.into_iter())
                 .map(|(blk, st)| {
@@ -434,6 +974,23 @@ async fn capture_commit(
                 })
                 .collect();
 
+            let final_state = TranslatedImageState {
+                image_id: image_id.clone(),
+                status: "ready".into(),
+                ocr_text: ocr_result.full_text.clone(),
+                translated_blocks: translated_blocks.clone(),
+                font_size,
+                note: note.clone(),
+            };
+            if let Ok(mut results) = state.translated_results.lock() {
+                results.insert(image_id.clone(), final_state.clone());
+            }
+            if let Some(label) = &trans_win_label {
+                if let Some(w) = app.get_webview_window(label) {
+                    let _ = w.emit("translated://ready", &final_state);
+                }
+            }
+
             let resp = CommitResponse {
                 image_id,
                 action: req.action,
@@ -443,10 +1000,6 @@ async fn capture_commit(
                 note,
             };
             let _ = app.emit("capture://result", &resp);
-            if let Some(main_win) = app.get_webview_window("main") {
-                let _ = main_win.show();
-                let _ = main_win.set_focus();
-            }
             Ok(resp)
         }
         other => Err(format!("unsupported action: {other}")),
@@ -470,9 +1023,12 @@ async fn translate_text(
     let task_id = Uuid::new_v4().to_string();
     let settings = state.settings.lock().map_err(|e| e.to_string())?.clone();
     let api_key = get_secret("openai_compat").ok().flatten().unwrap_or_default();
-    if api_key.trim().is_empty() {
-        return Err("请先在设置中配置 OpenAI 兼容 API Key".into());
+    if api_key.trim().is_empty() && !is_local_endpoint(&settings.openai_base_url) {
+        return Err("请先在「设置」中配置 AI API Key（本地 Ollama 除外）".into());
     }
+
+    let app_clone = app.clone();
+    let tid = task_id.clone();
 
     let cfg = OpenAiCompatConfig {
         provider_id: "openai_compat".into(),
@@ -487,8 +1043,6 @@ async fn translate_text(
         split_identifier: true,
     };
 
-    let app_clone = app.clone();
-    let tid = task_id.clone();
     tauri::async_runtime::spawn(async move {
         let res = translate_openai_stream(&cfg, &req, |chunk| {
             let _ = app_clone.emit(
@@ -546,11 +1100,178 @@ fn set_api_key(provider_id: String, api_key: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn get_translated_result(
+    state: tauri::State<'_, Arc<AppState>>,
+    image_id: String,
+) -> Result<Option<TranslatedImageState>, String> {
+    let results = state.translated_results.lock().map_err(|e| e.to_string())?;
+    Ok(results.get(&image_id).cloned())
+}
+
+#[tauri::command]
+fn complete_onboarding(
+    app: AppHandle,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let mut settings = state.settings.lock().map_err(|e| e.to_string())?;
+    settings.onboarding_done = true;
+    persist_settings(&settings).map_err(|e| e.to_string())?;
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.hide();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn open_main_view(app: AppHandle, view: String) -> Result<(), String> {
+    tray::open_main_view(&app, &view);
+    Ok(())
+}
+
+#[tauri::command]
+fn copy_cached_image(
+    app: AppHandle,
+    state: tauri::State<'_, Arc<AppState>>,
+    image_id: String,
+) -> Result<(), String> {
+    let (rgba, monitor) = {
+        let map = state.frames.lock().map_err(|e| e.to_string())?;
+        let entry = map
+            .get(&image_id)
+            .ok_or_else(|| "图片缓存已过期".to_string())?;
+        (entry.rgba.clone(), entry.monitor.clone())
+    };
+    write_clipboard_rgba(rgba.width() as usize, rgba.height() as usize, rgba.as_raw())
+        .map_err(|e| e.to_string())?;
+    show_top_toast(&app, monitor.as_ref(), "success", "已复制贴图到剪贴板", None, None);
+    Ok(())
+}
+
+#[tauri::command]
+fn save_cached_image(
+    app: AppHandle,
+    state: tauri::State<'_, Arc<AppState>>,
+    image_id: String,
+) -> Result<String, String> {
+    let (rgba, monitor) = {
+        let map = state.frames.lock().map_err(|e| e.to_string())?;
+        let entry = map
+            .get(&image_id)
+            .ok_or_else(|| "图片缓存已过期".to_string())?;
+        (entry.rgba.clone(), entry.monitor.clone())
+    };
+    let png = encode_png(&rgba).map_err(|e| e.to_string())?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let filename = format!("onlytrans-pin-{ts}.png");
+    let path = save_exported_png(&filename, &png).map_err(|e| e.to_string())?;
+    show_top_toast(
+        &app,
+        monitor.as_ref(),
+        "success",
+        "已保存到 图片/OnlyTrans",
+        None,
+        None,
+    );
+    Ok(path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
 fn has_api_key(provider_id: String) -> Result<bool, String> {
     Ok(get_secret(&provider_id)
         .map_err(|e| e.to_string())?
         .map(|s| !s.trim().is_empty())
         .unwrap_or(false))
+}
+
+#[tauri::command]
+fn copy_png_base64(png_base64: String) -> Result<(), String> {
+    let (rgba, _) = decode_png_data_url(&png_base64)?;
+    write_clipboard_rgba(rgba.width() as usize, rgba.height() as usize, rgba.as_raw())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn pin_png_base64(
+    app: AppHandle,
+    state: tauri::State<'_, Arc<AppState>>,
+    png_base64: String,
+) -> Result<String, String> {
+    let (rgba, png) = decode_png_data_url(&png_base64)?;
+    let image_id = Uuid::new_v4().to_string();
+    let w = (rgba.width() as f64 / 1.5).clamp(200.0, 1080.0);
+    let h = (rgba.height() as f64 / 1.5).clamp(140.0, 800.0);
+
+    {
+        let mut map = state.frames.lock().map_err(|e| e.to_string())?;
+        if map.len() > 16 {
+            map.clear();
+        }
+        map.insert(
+            image_id.clone(),
+            CachedImage {
+                rgba,
+                bytes: png,
+                mime: "image/png",
+                monitor: None,
+            },
+        );
+    }
+
+    let label = format!("pin-{}", &image_id[..8]);
+    let url = format!("index.html?window=pin&imageId={image_id}");
+    WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(url.into()))
+        .title("OnlyTrans Pin")
+        .inner_size(w, h)
+        .decorations(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    Ok(image_id)
+}
+
+#[tauri::command]
+fn save_png_base64(png_base64: String) -> Result<String, String> {
+    let (_, png) = decode_png_data_url(&png_base64)?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let filename = format!("onlytrans-translated-{ts}.png");
+    let path = save_exported_png(&filename, &png).map_err(|e| e.to_string())?;
+    Ok(path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+async fn test_translation_connection(
+    base_url: String,
+    model: String,
+    target_lang: String,
+    api_key_override: Option<String>,
+) -> Result<String, String> {
+    let api_key = match api_key_override.as_deref().map(str::trim) {
+        Some(k) if !k.is_empty() => k.to_string(),
+        _ => get_secret("openai_compat").ok().flatten().unwrap_or_default(),
+    };
+    if api_key.trim().is_empty() && !is_local_endpoint(&base_url) {
+        return Err("请先输入或保存 API Key 再测试连接（本地 Ollama 除外）".into());
+    }
+    let cfg = OpenAiCompatConfig {
+        provider_id: "openai_compat".into(),
+        base_url,
+        api_key,
+        model,
+    };
+    let start = std::time::Instant::now();
+    let sample = test_openai_connection(&cfg, &target_lang)
+        .await
+        .map_err(|e| e.to_string())?;
+    let ms = start.elapsed().as_millis();
+    Ok(format!("连接成功（{ms}ms）· Hello → {sample}"))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -570,6 +1291,9 @@ pub fn run() {
                 for w in warnings {
                     eprintln!("[onlytrans][hotkey] {w}");
                 }
+                if !settings.onboarding_done {
+                    tray::open_main_view(handle, "onboarding");
+                }
             }
             Ok(())
         })
@@ -585,18 +1309,18 @@ pub fn run() {
         .register_uri_scheme_protocol("capture", move |_ctx, req| {
             let path = req.uri().path();
             let frame_id = path.trim_start_matches("/frame/").trim_matches('/');
-            let bytes = protocol_state
+            let entry = protocol_state
                 .frames
                 .lock()
                 .ok()
-                .and_then(|m| m.get(frame_id).map(|c| c.png.clone()));
+                .and_then(|m| m.get(frame_id).map(|c| (c.bytes.clone(), c.mime)));
 
-            match bytes {
-                Some(png) => tauri::http::Response::builder()
+            match entry {
+                Some((bytes, mime)) => tauri::http::Response::builder()
                     .status(200)
-                    .header("Content-Type", "image/png")
+                    .header("Content-Type", mime)
                     .header("Access-Control-Allow-Origin", "*")
-                    .body(png)
+                    .body(bytes)
                     .unwrap(),
                 None => tauri::http::Response::builder()
                     .status(404)
@@ -608,12 +1332,22 @@ pub fn run() {
             capture_start,
             capture_cancel,
             capture_commit,
+            get_capture_session,
             selection_read,
             translate_text,
             get_settings,
             save_settings,
             set_api_key,
             has_api_key,
+            copy_png_base64,
+            pin_png_base64,
+            save_png_base64,
+            test_translation_connection,
+            get_translated_result,
+            complete_onboarding,
+            open_main_view,
+            copy_cached_image,
+            save_cached_image,
         ])
         .run(tauri::generate_context!())
         .expect("error while running OnlyTrans");

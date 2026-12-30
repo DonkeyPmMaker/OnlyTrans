@@ -1,6 +1,34 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { AppSettings, captureFrameUrl, CommitResponse, ipc } from "../lib/ipc";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { AppSettings, ipc } from "../lib/ipc";
+import logoUrl from "../assets/logo.svg";
+
+function formatHotkeyFromEvent(e: React.KeyboardEvent): string | null {
+  const modOnly = ["Control", "Alt", "Shift", "Meta"];
+  if (modOnly.includes(e.key)) return null;
+
+  const parts: string[] = [];
+  if (e.ctrlKey) parts.push("Ctrl");
+  if (e.altKey) parts.push("Alt");
+  if (e.shiftKey) parts.push("Shift");
+  if (e.metaKey) parts.push("Super");
+
+  let key = e.key;
+  if (key.length === 1) {
+    key = key.toUpperCase();
+  } else if (key === " ") {
+    key = "Space";
+  }
+  // Require at least one modifier unless it's a Function key (F1-F12)
+  const isFKey = /^F([1-9]|1[0-2])$/.test(key);
+  if (parts.length === 0 && !isFKey) return null;
+
+  parts.push(key);
+  return parts.join("+");
+}
+
+type ViewMode = "onboarding" | "text" | "settings";
 
 interface TranslateChunkEvent {
   task_id: string;
@@ -14,37 +42,74 @@ interface SelectionEventPayload {
   auto_translate: boolean;
 }
 
+const TARGET_LANGS = [
+  { code: "zh-CN", label: "简体中文" },
+  { code: "en", label: "English" },
+  { code: "ja", label: "日本語" },
+  { code: "ko", label: "한국어" },
+  { code: "zh-TW", label: "繁體中文" },
+  { code: "fr", label: "Français" },
+  { code: "de", label: "Deutsch" },
+];
+
+const PROVIDER_PRESETS = [
+  { name: "DeepSeek", baseUrl: "https://api.deepseek.com/v1", model: "deepseek-chat" },
+  { name: "硅基流动", baseUrl: "https://api.siliconflow.cn/v1", model: "Qwen/Qwen2.5-7B-Instruct" },
+  { name: "OpenAI", baseUrl: "https://api.openai.com/v1", model: "gpt-4o-mini" },
+  { name: "智谱 GLM", baseUrl: "https://open.bigmodel.cn/api/paas/v4", model: "glm-4-flash" },
+  { name: "本地 Ollama", baseUrl: "http://localhost:11434/v1", model: "qwen2.5:7b" },
+];
+
+function IconSparkle() {
+  return (
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M12 3l1.9 5.8a2 2 0 0 0 1.3 1.3L21 12l-5.8 1.9a2 2 0 0 0-1.3 1.3L12 21l-1.9-5.8a2 2 0 0 0-1.3-1.3L3 12l5.8-1.9a2 2 0 0 0 1.3-1.3L12 3z" />
+    </svg>
+  );
+}
+
+function IconSettings() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <circle cx="12" cy="12" r="3" />
+      <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+    </svg>
+  );
+}
+
 export function MainWindow() {
+  const [view, setView] = useState<ViewMode>("onboarding");
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [hasKey, setHasKey] = useState(false);
-  const [status, setStatus] = useState("就绪：点击「截屏 / 原图翻译」体验 Spike 1 链路");
-
-  const [lastCapture, setLastCapture] = useState<CommitResponse | null>(null);
-  const [showOriginal, setShowOriginal] = useState(false);
-  const [imgNatural, setImgNatural] = useState<{ w: number; h: number }>({ w: 1, h: 1 });
+  const [testingConn, setTestingConn] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
 
   const [inputText, setInputText] = useState("");
   const [translatedText, setTranslatedText] = useState("");
   const [translating, setTranslating] = useState(false);
+  const [recordingField, setRecordingField] = useState<keyof AppSettings | null>(null);
+  const activeTaskIdRef = useRef<string | null>(null);
 
   useEffect(() => {
-    void ipc.getSettings().then(setSettings);
+    void ipc.getSettings().then((cfg) => {
+      setSettings(cfg);
+      setView(cfg.onboarding_done ? "text" : "onboarding");
+    });
     void ipc.hasApiKey("openai_compat").then(setHasKey);
 
-    const unlistenCapture = listen<CommitResponse>("capture://result", (ev) => {
-      setLastCapture(ev.payload);
-      if (ev.payload.ocr_text) {
-        setInputText(ev.payload.ocr_text);
-      }
-      if (ev.payload.note) {
-        setStatus(ev.payload.note);
+    const unlistenNav = listen<string>("main://navigate", (ev) => {
+      if (ev.payload === "onboarding" || ev.payload === "text" || ev.payload === "settings") {
+        setView(ev.payload);
       }
     });
 
     const unlistenChunk = listen<TranslateChunkEvent>("translate://chunk", (ev) => {
+      if (!activeTaskIdRef.current || ev.payload.task_id !== activeTaskIdRef.current) {
+        return;
+      }
       if (ev.payload.error) {
-        setStatus(`翻译错误：${ev.payload.error}`);
+        setNotice(`翻译失败：${ev.payload.error}`);
         setTranslating(false);
         return;
       }
@@ -57,8 +122,8 @@ export function MainWindow() {
     });
 
     const unlistenSelection = listen<SelectionEventPayload>("selection://captured", (ev) => {
+      setView("text");
       setInputText(ev.payload.text);
-      setStatus("全局热键已获取划词内容");
       if (ev.payload.auto_translate && ev.payload.text.trim()) {
         setTranslatedText("");
         setTranslating(true);
@@ -67,40 +132,31 @@ export function MainWindow() {
           .then((cfg) => ipc.translateText(ev.payload.text, "auto", cfg.target_lang))
           .catch((e) => {
             setTranslating(false);
-            setStatus(String(e));
+            setNotice(String(e));
           });
       }
     });
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.code === "Space" && document.activeElement?.tagName !== "TEXTAREA" && document.activeElement?.tagName !== "INPUT") {
-        e.preventDefault();
-        setShowOriginal(true);
-      }
-    };
-    const onKeyUp = (e: KeyboardEvent) => {
-      if (e.code === "Space") {
-        setShowOriginal(false);
+      if (e.key === "Escape") {
+        void getCurrentWindow().hide();
       }
     };
     window.addEventListener("keydown", onKeyDown);
-    window.addEventListener("keyup", onKeyUp);
 
     return () => {
       window.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener("keyup", onKeyUp);
-      void unlistenCapture.then((f) => f());
+      void unlistenNav.then((f) => f());
       void unlistenChunk.then((f) => f());
       void unlistenSelection.then((f) => f());
     };
   }, []);
 
-  const triggerCapture = async () => {
+  const triggerCapture = async (mode: "area" | "image_translate" | "ocr") => {
     try {
-      setStatus("正在冻结屏幕...");
-      await ipc.captureStart();
+      await ipc.captureStart(mode);
     } catch (e) {
-      setStatus(`截屏失败：${String(e)}`);
+      setNotice(`截屏失败：${String(e)}`);
     }
   };
 
@@ -108,126 +164,303 @@ export function MainWindow() {
     if (!inputText.trim() || !settings) return;
     setTranslatedText("");
     setTranslating(true);
+    setNotice(null);
     try {
-      await ipc.translateText(inputText, "auto", settings.target_lang);
+      const taskId = await ipc.translateText(inputText, "auto", settings.target_lang);
+      activeTaskIdRef.current = taskId;
     } catch (e) {
       setTranslating(false);
-      setStatus(String(e));
+      setNotice(String(e));
     }
   };
 
   const handleSaveSettings = async () => {
     if (!settings) return;
-    const warnings = await ipc.saveSettings(settings);
-    if (apiKeyInput.trim()) {
-      await ipc.setApiKey("openai_compat", apiKeyInput.trim());
-      setApiKeyInput("");
-      setHasKey(true);
-    }
-    if (warnings.length > 0) {
-      setStatus(`配置已保存，但部分快捷键有冲突：${warnings.join("；")}`);
-    } else {
-      setStatus("配置与全局快捷键已保存生效（API Key 已存入系统钥匙串）");
+    try {
+      const warnings = await ipc.saveSettings(settings);
+      if (apiKeyInput.trim()) {
+        await ipc.setApiKey("openai_compat", apiKeyInput.trim());
+        setApiKeyInput("");
+        setHasKey(true);
+      }
+      if (warnings.length > 0) {
+        setNotice(`已保存，但快捷键有冲突：${warnings.join("；")}`);
+      } else {
+        setNotice("设置已保存并立即生效");
+      }
+    } catch (e) {
+      setNotice(`保存失败：${String(e)}`);
     }
   };
 
+  const handleTestConnection = async () => {
+    if (!settings) return;
+    setTestingConn(true);
+    setNotice("正在测试连接...");
+    try {
+      const msg = await ipc.testTranslationConnection(
+        settings.openai_base_url,
+        settings.openai_model,
+        settings.target_lang,
+        apiKeyInput
+      );
+      setNotice(msg);
+    } catch (e) {
+      setNotice(`连接失败：${String(e)}`);
+    } finally {
+      setTestingConn(false);
+    }
+  };
+
+  const handleFinishOnboarding = async () => {
+    try {
+      await ipc.completeOnboarding();
+      setSettings((prev) => (prev ? { ...prev, onboarding_done: true } : prev));
+    } catch (e) {
+      setNotice(String(e));
+    }
+  };
+
+  // ==================== Transparent Floating Desktop Widget (Onboarding) ====================
+  if (view === "onboarding") {
+    return (
+      <div className="widget-onboarding-shell">
+        <div
+          className="widget-onboarding"
+          data-tauri-drag-region
+          onMouseDown={(e) => {
+            if (e.button !== 0 || (e.target as HTMLElement).closest("button")) return;
+            void getCurrentWindow().startDragging();
+          }}
+        >
+          <div className="widget-hero" data-tauri-drag-region>
+            <img src={logoUrl} alt="OnlyTrans" className="widget-logo" draggable={false} data-tauri-drag-region />
+            <div className="widget-title" data-tauri-drag-region>OnlyTrans</div>
+            <div className="widget-subtitle" data-tauri-drag-region>框一下，外文原地变中文</div>
+            <div className="widget-status" data-tauri-drag-region>
+              <i className={hasKey ? "dot-ready" : "dot-warn"} />
+              <span>
+                {hasKey
+                  ? `AI 翻译已就绪 · ${settings?.openai_model ?? "OpenAI"}`
+                  : "点下方「配置 AI」填入 Key 即可使用"}
+              </span>
+            </div>
+          </div>
+
+          <div className="widget-pills">
+            <button
+              className="widget-pill primary-pill"
+              onClick={() => void triggerCapture("image_translate")}
+            >
+              <kbd>{settings?.hotkey_image_translate ?? "Alt+I"}</kbd>
+              <span>截图原图翻译</span>
+              <em>试一下</em>
+            </button>
+
+            <button
+              className="widget-pill"
+              onClick={() => setView("text")}
+            >
+              <kbd>{settings?.hotkey_selection_translate ?? "Alt+D"}</kbd>
+              <span>划词悬浮翻译</span>
+              <em>随选随译</em>
+            </button>
+
+            <button
+              className="widget-pill"
+              onClick={() => void triggerCapture("area")}
+            >
+              <kbd>{settings?.hotkey_capture ?? "Alt+1"}</kbd>
+              <span>截图标注 / 贴图</span>
+              <em>试一下</em>
+            </button>
+
+            <button
+              className="widget-pill"
+              onClick={() => void triggerCapture("ocr")}
+            >
+              <kbd>{settings?.hotkey_silent_ocr ?? "Alt+C"}</kbd>
+              <span>静默提取文字</span>
+              <em>试一下</em>
+            </button>
+          </div>
+
+          <div className="widget-actions">
+            <button className="float-btn primary" onClick={() => void handleFinishOnboarding()}>
+              知道了，藏到托盘
+            </button>
+            <button className="float-btn" onClick={() => setView("settings")}>
+              <IconSettings />
+              <span>配置 AI</span>
+            </button>
+            <button className="float-btn" onClick={() => setView("text")}>
+              文字翻译
+            </button>
+          </div>
+
+          <div className="widget-drag-hint" data-tauri-drag-region>
+            按住空白处拖动 · 右键托盘图标随时打开设置 · Esc 隐藏
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // ==================== Frameless Glass Window (Settings & Text Translator) ====================
   return (
-    <div className="main-layout">
-      <header className="topbar">
-        <div className="brand">OnlyTrans</div>
-        <div className="actions">
-          <button className="primary" onClick={() => void triggerCapture()}>
-            截屏 / 原图翻译 / 贴图
-          </button>
+    <div className="glass-window">
+      <header
+        className="glass-top"
+        data-tauri-drag-region
+        onMouseDown={(e) => {
+          if (e.button !== 0 || (e.target as HTMLElement).closest("button")) return;
+          void getCurrentWindow().startDragging();
+        }}
+      >
+        <div className="brand-lockup">
+          <img src={logoUrl} alt="OnlyTrans" className="brand-logo-img" draggable={false} />
+          <span className="brand-name">OnlyTrans</span>
+        </div>
+
+        <div className="header-right">
+          <nav className="segmented-nav">
+            <button
+              className="seg-btn"
+              onClick={() => setView("onboarding")}
+            >
+              悬浮引导
+            </button>
+            <button
+              className={view === "text" ? "seg-btn active" : "seg-btn"}
+              onClick={() => setView("text")}
+            >
+              文字翻译
+            </button>
+            <button
+              className={view === "settings" ? "seg-btn active" : "seg-btn"}
+              onClick={() => setView("settings")}
+            >
+              <IconSettings />
+              <span>设置</span>
+            </button>
+          </nav>
           <button
-            onClick={async () => {
-              try {
-                const txt = await ipc.selectionRead();
-                setInputText(txt);
-                setStatus(txt ? "已获取划词文本" : "未检测到选中文本");
-              } catch (e) {
-                setStatus(String(e));
-              }
-            }}
+            className="win-close-btn"
+            onClick={() => void getCurrentWindow().hide()}
+            title="隐藏到托盘 (Esc)"
           >
-            读取划词
+            ✕
           </button>
         </div>
       </header>
 
-      <div className="status-bar">{status}</div>
+      {notice && (
+        <div className="notice-banner">
+          <span>{notice}</span>
+          <button className="notice-close" onClick={() => setNotice(null)}>
+            ✕
+          </button>
+        </div>
+      )}
 
-      <main className="grid">
-        <section className="card">
-          <div className="card-header">
-            <h3>原图覆盖翻译视图</h3>
-            {lastCapture && (
-              <span className="hint">按住 Space 对比原图</span>
+      {view === "text" && (
+        <div className="text-workspace">
+          <div className="workspace-bar">
+            <div className="row">
+              <button className="btn-primary btn-sm" onClick={() => void triggerCapture("image_translate")}>
+                <IconSparkle />
+                <span>截图原图翻译</span>
+              </button>
+              <button
+                className="btn-ghost btn-sm"
+                onClick={async () => {
+                  try {
+                    const txt = await ipc.selectionRead();
+                    setInputText(txt);
+                    if (!txt) setNotice("未检测到选中文本");
+                  } catch (e) {
+                    setNotice(String(e));
+                  }
+                }}
+              >
+                读取划词
+              </button>
+            </div>
+            {settings && (
+              <select
+                className="select-pill"
+                value={settings.target_lang}
+                onChange={(e) => {
+                  const next = { ...settings, target_lang: e.target.value };
+                  setSettings(next);
+                  void ipc.saveSettings(next);
+                }}
+              >
+                {TARGET_LANGS.map((l) => (
+                  <option key={l.code} value={l.code}>
+                    目标：{l.label}
+                  </option>
+                ))}
+              </select>
             )}
           </div>
-          {lastCapture ? (
-            <div className="image-overlay-stage">
-              <img
-                src={captureFrameUrl(lastCapture.image_id)}
-                alt="Captured"
-                onLoad={(e) =>
-                  setImgNatural({
-                    w: e.currentTarget.naturalWidth || 1,
-                    h: e.currentTarget.naturalHeight || 1,
-                  })
-                }
-              />
-              {!showOriginal &&
-                lastCapture.translated_blocks.map((blk) => {
-                  const [br, bg, bb, ba] = blk.bg_rgba;
-                  const [fr, fg, fb, fa] = blk.fg_rgba;
-                  return (
-                    <div
-                      key={blk.id}
-                      className="overlay-text-block"
-                      style={{
-                        left: `${(blk.bbox.x / imgNatural.w) * 100}%`,
-                        top: `${(blk.bbox.y / imgNatural.h) * 100}%`,
-                        width: `${(blk.bbox.width / imgNatural.w) * 100}%`,
-                        height: `${(blk.bbox.height / imgNatural.h) * 100}%`,
-                        backgroundColor: `rgba(${br},${bg},${bb},${ba / 255})`,
-                        color: `rgba(${fr},${fg},${fb},${fa / 255})`,
-                        borderRadius: blk.is_complex_bg ? "4px" : "2px",
-                      }}
-                      title={`原文: ${blk.src}`}
-                    >
-                      {blk.dst}
-                    </div>
-                  );
-                })}
-            </div>
-          ) : (
-            <div className="empty-box">
-              点击上方「截屏 / 原图翻译 / 贴图」，框选区域后点「原图翻译」即可在此查看覆盖效果。
-            </div>
-          )}
-        </section>
 
-        <section className="card">
-          <h3>文本 / OCR 翻译</h3>
           <textarea
-            rows={5}
+            className="text-input-area"
+            rows={4}
             value={inputText}
             onChange={(e) => setInputText(e.target.value)}
-            placeholder="输入文本、划词或截图 OCR 文本将显示在此..."
+            placeholder="粘贴或输入要翻译的内容..."
           />
+
           <div className="row">
-            <button className="primary" disabled={translating} onClick={() => void triggerTranslate()}>
-              {translating ? "流式翻译中..." : "翻译"}
+            <button className="btn-primary" disabled={translating} onClick={() => void triggerTranslate()}>
+              {translating ? "翻译中..." : "立即翻译"}
+            </button>
+            <button
+              className="btn-ghost"
+              disabled={!translatedText}
+              onClick={() => {
+                void navigator.clipboard?.writeText(translatedText);
+                setNotice("已复制译文");
+              }}
+            >
+              复制译文
             </button>
           </div>
-          <pre className="output-box">{translatedText || "译文将流式输出在此..."}</pre>
 
-          {settings && (
-            <div className="settings-panel">
-              <h4>引擎配置（OpenAI 兼容）</h4>
-              <label>
-                Base URL
+          <div className="text-output-area">
+            {translatedText || <span className="placeholder-text">译文将显示在这里...</span>}
+          </div>
+        </div>
+      )}
+
+      {view === "settings" && settings && (
+        <div className="settings-stack">
+          <section className="panel-card">
+            <div className="panel-title">AI 翻译引擎（点击一键填充预设）</div>
+            <div className="preset-row">
+              {PROVIDER_PRESETS.map((p) => (
+                <button
+                  key={p.name}
+                  type="button"
+                  className={`chip-btn ${settings.openai_base_url === p.baseUrl ? "active" : ""}`}
+                  onClick={() =>
+                    setSettings({
+                      ...settings,
+                      engine_mode: "openai",
+                      openai_base_url: p.baseUrl,
+                      openai_model: p.model,
+                    })
+                  }
+                >
+                  {p.name}
+                </button>
+              ))}
+            </div>
+            <div className="hotkey-grid">
+              <label className="field">
+                <span>接口地址（Base URL）</span>
                 <input
                   value={settings.openai_base_url}
                   onChange={(e) =>
@@ -235,8 +468,8 @@ export function MainWindow() {
                   }
                 />
               </label>
-              <label>
-                Model
+              <label className="field">
+                <span>模型名称</span>
                 <input
                   value={settings.openai_model}
                   onChange={(e) =>
@@ -244,8 +477,10 @@ export function MainWindow() {
                   }
                 />
               </label>
-              <label>
-                API Key（{hasKey ? "已存于系统钥匙串" : "未配置"}）
+            </div>
+            <div className="hotkey-grid">
+              <label className="field">
+                <span>API Key（{hasKey ? "已保存" : "未填写 · Ollama 可留空"}）</span>
                 <input
                   type="password"
                   value={apiKeyInput}
@@ -253,50 +488,93 @@ export function MainWindow() {
                   placeholder="sk-..."
                 />
               </label>
-              <h4>全局快捷键（保存后即时生效）</h4>
-              <div className="hotkey-grid">
-                <label>
-                  区域截图/标注
-                  <input
-                    value={settings.hotkey_capture}
-                    onChange={(e) =>
-                      setSettings({ ...settings, hotkey_capture: e.target.value })
-                    }
-                  />
-                </label>
-                <label>
-                  原图覆盖翻译
-                  <input
-                    value={settings.hotkey_image_translate}
-                    onChange={(e) =>
-                      setSettings({ ...settings, hotkey_image_translate: e.target.value })
-                    }
-                  />
-                </label>
-                <label>
-                  静默截图 OCR
-                  <input
-                    value={settings.hotkey_silent_ocr}
-                    onChange={(e) =>
-                      setSettings({ ...settings, hotkey_silent_ocr: e.target.value })
-                    }
-                  />
-                </label>
-                <label>
-                  划词翻译
-                  <input
-                    value={settings.hotkey_selection_translate}
-                    onChange={(e) =>
-                      setSettings({ ...settings, hotkey_selection_translate: e.target.value })
-                    }
-                  />
-                </label>
-              </div>
-              <button onClick={() => void handleSaveSettings()}>保存配置与快捷键</button>
+              <label className="field">
+                <span>默认目标语言</span>
+                <select
+                  className="select-pill full-w"
+                  value={settings.target_lang}
+                  onChange={(e) =>
+                    setSettings({ ...settings, target_lang: e.target.value })
+                  }
+                >
+                  {TARGET_LANGS.map((l) => (
+                    <option key={l.code} value={l.code}>
+                      {l.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
             </div>
-          )}
-        </section>
-      </main>
+            <div className="row font-size-row">
+              <button className="btn-ghost btn-sm" disabled={testingConn} onClick={() => void handleTestConnection()}>
+                {testingConn ? "测试中..." : "测试连接"}
+              </button>
+              <label className="font-slider-label">
+                <span>原图译文字号：<strong>{settings.overlay_font_size || 15}px</strong></span>
+                <input
+                  type="range"
+                  min={12}
+                  max={24}
+                  step={1}
+                  value={settings.overlay_font_size || 15}
+                  onChange={(e) =>
+                    setSettings({
+                      ...settings,
+                      overlay_font_size: Number(e.target.value),
+                    })
+                  }
+                />
+              </label>
+            </div>
+          </section>
+
+          <section className="panel-card">
+            <div className="panel-title">全局快捷键（点击输入框直接按组合键录制）</div>
+            <div className="hotkey-grid">
+              {(
+                [
+                  ["hotkey_image_translate", "截图原图翻译"],
+                  ["hotkey_selection_translate", "划词悬浮翻译"],
+                  ["hotkey_capture", "截图标注 / 贴图"],
+                  ["hotkey_silent_ocr", "静默提取文字"],
+                ] as const
+              ).map(([field, label]) => {
+                const isRec = recordingField === field;
+                return (
+                  <label key={field} className="field">
+                    <span>{label}</span>
+                    <input
+                      readOnly
+                      className={isRec ? "hotkey-input recording" : "hotkey-input"}
+                      value={isRec ? "请按下组合键..." : String(settings[field])}
+                      onFocus={() => setRecordingField(field)}
+                      onBlur={() => setRecordingField(null)}
+                      onKeyDown={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        if (e.key === "Escape") {
+                          setRecordingField(null);
+                          return;
+                        }
+                        const combo = formatHotkeyFromEvent(e);
+                        if (combo) {
+                          setSettings({ ...settings, [field]: combo });
+                          setRecordingField(null);
+                        }
+                      }}
+                    />
+                  </label>
+                );
+              })}
+            </div>
+            <div className="row">
+              <button className="btn-primary" onClick={() => void handleSaveSettings()}>
+                保存设置
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
     </div>
   );
 }

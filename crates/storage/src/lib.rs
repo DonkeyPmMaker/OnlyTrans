@@ -32,6 +32,9 @@ pub struct TranslateRecord {
 #[serde(default)]
 pub struct AppSettings {
     pub target_lang: String,
+    pub engine_mode: String, // "free" | "openai"
+    pub onboarding_done: bool,
+    pub overlay_font_size: u32,
     pub double_copy_translate: bool,
     pub openai_base_url: String,
     pub openai_model: String,
@@ -45,6 +48,9 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             target_lang: "zh-CN".into(),
+            engine_mode: "openai".into(),
+            onboarding_done: false,
+            overlay_font_size: 15,
             double_copy_translate: false,
             openai_base_url: "https://api.openai.com/v1".into(),
             openai_model: "gpt-4o-mini".into(),
@@ -188,6 +194,24 @@ pub fn persist_settings(settings: &AppSettings) -> Result<()> {
     std::fs::write(&path, json)
         .with_context(|| format!("failed to write settings to {}", path.display()))?;
     Ok(())
+}
+
+pub fn default_export_dir() -> Result<std::path::PathBuf> {
+    let base = dirs::picture_dir()
+        .or_else(dirs::desktop_dir)
+        .or_else(dirs::download_dir)
+        .context("unable to resolve OS pictures/desktop directory")?;
+    Ok(base.join("OnlyTrans"))
+}
+
+pub fn save_exported_png(filename: &str, png_bytes: &[u8]) -> Result<std::path::PathBuf> {
+    let dir = default_export_dir()?;
+    std::fs::create_dir_all(&dir)
+        .with_context(|| format!("failed to create export dir {}", dir.display()))?;
+    let path = dir.join(filename);
+    std::fs::write(&path, png_bytes)
+        .with_context(|| format!("failed to write exported PNG to {}", path.display()))?;
+    Ok(path)
 }
 
 pub fn set_secret(provider_id: &str, secret: &str) -> Result<()> {

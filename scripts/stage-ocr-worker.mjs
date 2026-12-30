@@ -37,10 +37,13 @@ execFileSync("cargo", cargoArgs, {
 });
 
 const profileDir = isRelease ? "release" : "debug";
+const targetRoot = process.env.CARGO_TARGET_DIR
+  ? path.resolve(process.env.CARGO_TARGET_DIR)
+  : path.join(repoRoot, "target");
 const srcBin =
   targetIdx >= 0
-    ? path.join(repoRoot, "target", targetTriple, profileDir, `ocr-worker${exeSuffix}`)
-    : path.join(repoRoot, "target", profileDir, `ocr-worker${exeSuffix}`);
+    ? path.join(targetRoot, targetTriple, profileDir, `ocr-worker${exeSuffix}`)
+    : path.join(targetRoot, profileDir, `ocr-worker${exeSuffix}`);
 
 if (!fs.existsSync(srcBin)) {
   throw new Error(`Expected ocr-worker binary not found at ${srcBin}`);
