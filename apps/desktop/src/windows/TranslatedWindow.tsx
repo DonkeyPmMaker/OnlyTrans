@@ -47,7 +47,8 @@ export function TranslatedWindow({ imageId }: { imageId: string }) {
   };
 
   useEffect(() => {
-    const unlistenInit = listen<string>("translated://init", (ev) => {
+    const currentWin = getCurrentWindow();
+    const unlistenInit = currentWin.listen<string>("translated://init", (ev) => {
       const nextId = ev.payload;
       activeIdRef.current = nextId;
       chatTaskIdRef.current = null;

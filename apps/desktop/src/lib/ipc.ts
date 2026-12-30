@@ -129,6 +129,8 @@ export const ipc = {
   getSettings: () => invoke<AppSettings>("get_settings"),
   saveSettings: (settings: AppSettings) =>
     invoke<string[]>("save_settings", { settings }),
+  pauseHotkeys: () => invoke<void>("pause_hotkeys"),
+  resumeHotkeys: () => invoke<string[]>("resume_hotkeys"),
   setApiKey: (providerId: string, apiKey: string) =>
     invoke<void>("set_api_key", { providerId, apiKey }),
   hasApiKey: (providerId: string) =>
@@ -155,6 +157,8 @@ export const ipc = {
     invoke<TranslatedImageState | null>("get_translated_result", { imageId }),
   completeOnboarding: () => invoke<void>("complete_onboarding"),
   openMainView: (view: string) => invoke<void>("open_main_view", { view }),
+  triggerSelectionTranslate: () => invoke<void>("trigger_selection_translate_cmd"),
+  quitApp: () => invoke<void>("quit_app"),
   copyCachedImage: (imageId: string) =>
     invoke<void>("copy_cached_image", { imageId }),
   saveCachedImage: (imageId: string) =>

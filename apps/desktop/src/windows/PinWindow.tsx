@@ -1,29 +1,43 @@
 import React, { useEffect, useState } from "react";
-import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow, PhysicalSize } from "@tauri-apps/api/window";
 import { captureFrameUrl, ipc } from "../lib/ipc";
+
+interface CtxPos {
+  x: number;
+  y: number;
+}
 
 export function PinWindow({ imageId }: { imageId: string }) {
   const [activeImageId, setActiveImageId] = useState(imageId);
   const [opacity, setOpacity] = useState(1);
+  const [ctxMenu, setCtxMenu] = useState<CtxPos | null>(null);
 
   useEffect(() => {
-    const unlisten = listen<string>("pin://load", (ev) => {
+    const win = getCurrentWindow();
+    const unlisten = win.listen<string>("pin://load", (ev) => {
       setOpacity(1);
+      setCtxMenu(null);
       setActiveImageId(ev.payload);
     });
 
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        void getCurrentWindow().close();
+        if (ctxMenu) {
+          setCtxMenu(null);
+        } else {
+          void getCurrentWindow().close();
+        }
       }
     };
+    const onGlobalClick = () => setCtxMenu(null);
     window.addEventListener("keydown", onKey);
+    window.addEventListener("click", onGlobalClick);
     return () => {
       window.removeEventListener("keydown", onKey);
+      window.removeEventListener("click", onGlobalClick);
       void unlisten.then((fn) => fn());
     };
-  }, []);
+  }, [ctxMenu]);
 
   if (!activeImageId) {
     return null;
@@ -38,15 +52,17 @@ export function PinWindow({ imageId }: { imageId: string }) {
     try {
       const size = await win.innerSize();
       const ratio = size.height > 0 ? size.width / size.height : 1;
-      const factor = e.deltaY < 0 ? 1.1 : 0.91;
-      let newW = Math.round(Math.max(120, Math.min(1800, size.width * factor)));
+      const factor = e.deltaY < 0 ? 1.12 : 0.89;
+      let newW = Math.round(size.width * factor);
       let newH = Math.round(newW / ratio);
-      if (newH < 80) {
-        newH = 80;
-        newW = Math.round(newH * ratio);
-      } else if (newH > 1200) {
-        newH = 1200;
-        newW = Math.round(newH * ratio);
+      // Only enforce a tiny minimum size (32px); no upper limit on zooming in
+      const minSide = 32;
+      if (newW < minSide) {
+        newW = minSide;
+        newH = Math.max(minSide, Math.round(newW / ratio));
+      } else if (newH < minSide) {
+        newH = minSide;
+        newW = Math.max(minSide, Math.round(newH * ratio));
       }
       await win.setSize(new PhysicalSize(newW, newH));
     } catch {
@@ -54,17 +70,29 @@ export function PinWindow({ imageId }: { imageId: string }) {
     }
   };
 
+  const handleContextMenu = (e: React.MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const menuW = 136;
+    const menuH = 104;
+    const x = Math.max(6, Math.min(e.clientX, window.innerWidth - menuW - 6));
+    const y = Math.max(6, Math.min(e.clientY, window.innerHeight - menuH - 6));
+    setCtxMenu({ x, y });
+  };
+
   return (
     <div
       className="pin-root"
       style={{ opacity }}
       onWheel={(e) => void handleWheel(e)}
+      onContextMenu={handleContextMenu}
       onDoubleClick={() => void getCurrentWindow().close()}
       onMouseDown={(e) => {
-        if (e.button !== 0 || (e.target as HTMLElement).closest("button")) return;
+        if (e.button !== 0 || (e.target as HTMLElement).closest("button, .pin-ctx-menu")) return;
+        setCtxMenu(null);
         void getCurrentWindow().startDragging();
       }}
-      title="拖动移动 · 滚轮缩放 · Shift+滚轮调透明度 · 双击或 Esc 关闭"
+      title="拖动移动 · 滚轮自由缩放 · Shift+滚轮调透明度 · 右键菜单 · 双击或 Esc 关闭"
     >
       <img
         src={captureFrameUrl(activeImageId)}
@@ -87,6 +115,43 @@ export function PinWindow({ imageId }: { imageId: string }) {
         }}
       />
 
+      {ctxMenu && (
+        <div
+          className="pin-ctx-menu"
+          style={{ left: ctxMenu.x, top: ctxMenu.y }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            className="pin-ctx-item"
+            onClick={() => {
+              setCtxMenu(null);
+              void ipc.copyCachedImage(activeImageId);
+            }}
+          >
+            复制图像
+          </button>
+          <button
+            className="pin-ctx-item"
+            onClick={() => {
+              setCtxMenu(null);
+              void ipc.saveCachedImage(activeImageId);
+            }}
+          >
+            将图像另存为
+          </button>
+          <div className="pin-ctx-sep" />
+          <button
+            className="pin-ctx-item danger"
+            onClick={() => {
+              setCtxMenu(null);
+              void getCurrentWindow().close();
+            }}
+          >
+            关闭贴图
+          </button>
+        </div>
+      )}
+
       <div className="pin-hover-dock">
         <button className="dock-btn" onClick={() => void ipc.copyCachedImage(activeImageId)}>
           复制
@@ -100,7 +165,10 @@ export function PinWindow({ imageId }: { imageId: string }) {
           onClick={() => void getCurrentWindow().close()}
           title="关闭 (Esc)"
         >
-          ✕
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+            <line x1="18" y1="6" x2="6" y2="18" />
+            <line x1="6" y1="6" x2="18" y2="18" />
+          </svg>
         </button>
       </div>
     </div>

@@ -53,6 +53,7 @@ export function OverlayWindow() {
   const imgRef = useRef<HTMLImageElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const loupeCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const textInputRef = useRef<HTMLInputElement | null>(null);
   const activeFrameIdRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -80,7 +81,8 @@ export function OverlayWindow() {
       });
     }
 
-    const unlistenReady = listen<CaptureSessionPayload>("capture://ready", (ev) => {
+    const currentWin = getCurrentWindow();
+    const unlistenReady = currentWin.listen<CaptureSessionPayload>("capture://ready", (ev) => {
       applySession(ev.payload);
     });
 
@@ -349,7 +351,7 @@ export function OverlayWindow() {
 
   const handleRootMouseDown = (e: React.MouseEvent) => {
     if (e.button !== 0) return;
-    if (busy || (e.target as HTMLElement).closest(".overlay-toolbar")) return;
+    if (busy || (e.target as HTMLElement).closest(".overlay-toolbar, .overlay-text-input")) return;
     if (textDraft) {
       commitTextDraft();
       return;
@@ -369,7 +371,12 @@ export function OverlayWindow() {
       const lx = e.clientX - rect.x;
       const ly = e.clientY - rect.y;
       if (tool === "text") {
+        // Prevent browser mousedown default from stealing focus away from the newly mounted input
+        e.preventDefault();
         setTextDraft({ x: lx, y: ly, value: "" });
+        requestAnimationFrame(() => {
+          textInputRef.current?.focus();
+        });
         return;
       }
       const id = `sh-${Date.now()}`;
@@ -685,6 +692,7 @@ export function OverlayWindow() {
 
           {textDraft && (
             <input
+              ref={textInputRef}
               autoFocus
               className="overlay-text-input"
               style={{
@@ -693,8 +701,10 @@ export function OverlayWindow() {
                 color,
               }}
               value={textDraft.value}
+              onMouseDown={(e) => e.stopPropagation()}
               onChange={(e) => setTextDraft({ ...textDraft, value: e.target.value })}
               onKeyDown={(e) => {
+                e.stopPropagation();
                 if (e.key === "Enter") {
                   e.preventDefault();
                   commitTextDraft();

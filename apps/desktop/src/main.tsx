@@ -6,6 +6,8 @@ import { PinWindow } from "./windows/PinWindow";
 import { TranslatedWindow } from "./windows/TranslatedWindow";
 import { ToastWindow } from "./windows/ToastWindow";
 import { SelectionWindow } from "./windows/SelectionWindow";
+import { TrayMenuWindow } from "./windows/TrayMenuWindow";
+import { SplashWindow } from "./windows/SplashWindow";
 import "./styles.css";
 
 const params = new URLSearchParams(window.location.search);
@@ -18,8 +20,19 @@ function Root() {
   if (winType === "translated") return <TranslatedWindow imageId={imageId} />;
   if (winType === "toast") return <ToastWindow />;
   if (winType === "selection") return <SelectionWindow />;
+  if (winType === "tray") return <TrayMenuWindow />;
+  if (winType === "splash") return <SplashWindow />;
   return <MainWindow />;
 }
+
+// Suppress native WebView2 browser context menu ("更多工具", "检查", etc.) except on editable inputs
+window.addEventListener("contextmenu", (e) => {
+  const target = e.target as HTMLElement | null;
+  if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)) {
+    return;
+  }
+  e.preventDefault();
+});
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>

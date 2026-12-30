@@ -231,6 +231,10 @@ fn disable_dwm_transitions(win: &tauri::WebviewWindow) {
         ) -> i32;
     }
     const DWMWA_TRANSITIONS_FORCEDISABLED: u32 = 3;
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWA_BORDER_COLOR: u32 = 34;
+    const DWMWCP_DONOTROUND: i32 = 1;
+    const DWMWA_COLOR_NONE: u32 = 0xFFFFFFFE;
     if let Ok(hwnd) = win.hwnd() {
         let disable: i32 = 1;
         unsafe {
@@ -239,6 +243,18 @@ fn disable_dwm_transitions(win: &tauri::WebviewWindow) {
                 DWMWA_TRANSITIONS_FORCEDISABLED,
                 (&disable as *const i32).cast(),
                 std::mem::size_of::<i32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd.0 as isize,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&DWMWCP_DONOTROUND as *const i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd.0 as isize,
+                DWMWA_BORDER_COLOR,
+                (&DWMWA_COLOR_NONE as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
             );
         }
     }
@@ -517,7 +533,7 @@ pub(crate) fn trigger_capture_with_mode(
                     frame.monitor.height as f64,
                 ));
             }
-            let _ = ov.emit("capture://ready", &payload);
+            let _ = app.emit_to(&label, "capture://ready", &payload);
             monitor_targets.push((label, frame_id, frame.monitor.clone()));
         }
 
@@ -807,8 +823,9 @@ async fn capture_commit(
                 {
                     let phys_x = mon.x.saturating_add(req.rect.x as i32);
                     let phys_y = mon.y.saturating_add(req.rect.y as i32);
-                    let phys_w = cropped.width().clamp(160, 1600);
-                    let phys_h = cropped.height().clamp(100, 1080);
+                    // Keep exact 1:1 physical pixel size of the captured selection (never stretch or shrink)
+                    let phys_w = cropped.width().clamp(24, mon.width.max(24));
+                    let phys_h = cropped.height().clamp(24, mon.height.max(24));
                     // Move to target monitor FIRST so Windows applies target monitor DPI, then set size
                     let _ = win.set_position(tauri::PhysicalPosition::new(phys_x, phys_y));
                     let _ = win.set_size(tauri::PhysicalSize::new(phys_w, phys_h));
@@ -817,12 +834,14 @@ async fn capture_commit(
                 {
                     let pos_x = (mon.x as f64) + (req.rect.x as f64 / scale);
                     let pos_y = (mon.y as f64) + (req.rect.y as f64 / scale);
+                    let exact_w = (cropped.width() as f64 / scale).max(24.0);
+                    let exact_h = (cropped.height() as f64 / scale).max(24.0);
                     let _ = win.set_position(tauri::LogicalPosition::new(pos_x, pos_y));
-                    let _ = win.set_size(tauri::LogicalSize::new(w, h));
+                    let _ = win.set_size(tauri::LogicalSize::new(exact_w, exact_h));
                 }
             }
             if is_prewarmed {
-                let _ = win.emit("pin://load", &image_id);
+                let _ = app.emit_to(win.label(), "pin://load", &image_id);
             }
             // PinWindow shows itself after image decodes + double rAF for zero flash.
 
@@ -957,7 +976,7 @@ async fn capture_commit(
                         }
                     }
                     if is_prewarmed {
-                        let _ = win.emit("translated://init", &image_id);
+                        let _ = app.emit_to(&lbl, "translated://init", &image_id);
                     }
                     Some(lbl)
                 } else {
@@ -1382,6 +1401,20 @@ fn save_settings(
 }
 
 #[tauri::command]
+fn pause_hotkeys(app: AppHandle) {
+    hotkeys::unregister_all_hotkeys(&app);
+}
+
+#[tauri::command]
+fn resume_hotkeys(
+    app: AppHandle,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<Vec<String>, String> {
+    let settings = state.settings.lock().map_err(|e| e.to_string())?.clone();
+    Ok(hotkeys::register_hotkeys(&app, &settings))
+}
+
+#[tauri::command]
 fn set_api_key(provider_id: String, api_key: String) -> Result<(), String> {
     set_secret(&provider_id, &api_key).map_err(|e| e.to_string())
 }
@@ -1413,6 +1446,16 @@ fn complete_onboarding(
 fn open_main_view(app: AppHandle, view: String) -> Result<(), String> {
     tray::open_main_view(&app, &view);
     Ok(())
+}
+
+#[tauri::command]
+fn trigger_selection_translate_cmd(app: AppHandle) {
+    trigger_selection_translate(&app);
+}
+
+#[tauri::command]
+fn quit_app(app: AppHandle) {
+    app.exit(0);
 }
 
 #[tauri::command]
@@ -1573,22 +1616,75 @@ pub fn run() {
         .setup(move |app| {
             let handle = app.handle();
             tray::setup_tray(handle)?;
-            if let Ok(settings) = setup_state.settings.lock() {
+            // Strip Windows 11 default 1px DWM gray border & corner chrome on all frameless transparent windows
+            for label in ["main", "overlay", "toast", "selection", "tray-menu", "splash"] {
+                if let Some(w) = handle.get_webview_window(label) {
+                    disable_dwm_transitions(&w);
+                }
+            }
+            let (show_onboarding, img_hotkey) = if let Ok(settings) = setup_state.settings.lock() {
                 let warnings = hotkeys::register_hotkeys(handle, &settings);
                 for w in warnings {
                     eprintln!("[onlytrans][hotkey] {w}");
                 }
-                if !settings.onboarding_done {
-                    tray::open_main_view(handle, "onboarding");
+                let has_key = get_secret("openai_compat")
+                    .ok()
+                    .flatten()
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false);
+                let needs_ai_setup = !has_key && !is_local_endpoint(&settings.openai_base_url);
+                (
+                    !settings.onboarding_done || needs_ai_setup,
+                    settings.hotkey_image_translate.clone(),
+                )
+            } else {
+                (false, "Alt+I".to_string())
+            };
+
+            if show_onboarding {
+                if let Some(splash) = handle.get_webview_window("splash") {
+                    let _ = splash.center();
+                    let _ = splash.show();
                 }
             }
+
             // Pre-warm secondary monitor overlays and standby pin/trans windows shortly after startup
             // so even the very first shortcut press is instantaneous (<30ms).
             let warm_handle = handle.clone();
             let warm_state = setup_state.clone();
             tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(320)).await;
                 prewarm_windows(&warm_handle, &warm_state);
+
+                if show_onboarding {
+                    tokio::time::sleep(std::time::Duration::from_millis(560)).await;
+                    let _ = warm_handle.emit_to("splash", "splash://close", ());
+                    tokio::time::sleep(std::time::Duration::from_millis(220)).await;
+                    if let Some(splash) = warm_handle.get_webview_window("splash") {
+                        let _ = splash.hide();
+                    }
+                    tray::open_main_view(&warm_handle, "onboarding");
+                } else {
+                    let mon = list_monitors().ok().and_then(|mut list| {
+                        list.iter()
+                            .position(|m| m.is_primary)
+                            .map(|i| list.remove(i))
+                            .or_else(|| list.into_iter().next())
+                    });
+                    let hk = if img_hotkey.trim().is_empty() {
+                        "Alt+I"
+                    } else {
+                        img_hotkey.trim()
+                    };
+                    show_top_toast(
+                        &warm_handle,
+                        mon.as_ref(),
+                        "success",
+                        format!("OnlyTrans 已就绪 · 按 {hk} 截图原图翻译"),
+                        None,
+                        None,
+                    );
+                }
             });
             Ok(())
         })
@@ -1597,6 +1693,10 @@ pub fn run() {
             if window.label() == "main" {
                 if let WindowEvent::CloseRequested { api, .. } = event {
                     api.prevent_close();
+                    let _ = window.hide();
+                }
+            } else if window.label() == "tray-menu" {
+                if let WindowEvent::Focused(false) = event {
                     let _ = window.hide();
                 }
             }
@@ -1633,6 +1733,8 @@ pub fn run() {
             ai_chat,
             get_settings,
             save_settings,
+            pause_hotkeys,
+            resume_hotkeys,
             set_api_key,
             has_api_key,
             copy_png_base64,
@@ -1642,6 +1744,8 @@ pub fn run() {
             get_translated_result,
             complete_onboarding,
             open_main_view,
+            trigger_selection_translate_cmd,
+            quit_app,
             copy_cached_image,
             save_cached_image,
         ])
