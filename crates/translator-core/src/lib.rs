@@ -31,6 +31,12 @@ pub struct BatchBlockOutput {
     pub translated: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub role: String, // "system" | "user" | "assistant"
+    pub content: String,
+}
+
 /// Detect whether input text is predominantly Chinese (excluding Japanese kana & Korean hangul).
 pub fn is_predominantly_chinese(text: &str) -> bool {
     let mut han_count = 0usize;
@@ -200,6 +206,67 @@ where
         let err_body = resp.text().await.unwrap_or_default();
         let snippet: String = err_body.chars().take(180).collect();
         anyhow::bail!("translation provider returned HTTP {status}: {snippet}");
+    }
+
+    let mut stream = resp.bytes_stream();
+    let mut buffer = String::new();
+    let mut full = String::new();
+
+    while let Some(item) = stream.next().await {
+        let bytes = item?;
+        buffer.push_str(&String::from_utf8_lossy(&bytes));
+        while let Some(pos) = buffer.find('\n') {
+            let line = buffer[..pos].trim().to_string();
+            buffer.drain(..=pos);
+            if let Some(data) = line.strip_prefix("data:") {
+                let data = data.trim();
+                if data == "[DONE]" || data.is_empty() {
+                    continue;
+                }
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(data) {
+                    if let Some(delta) = v["choices"][0]["delta"]["content"].as_str() {
+                        full.push_str(delta);
+                        on_chunk(delta);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(full)
+}
+
+/// Multi-turn streaming chat with any OpenAI-compatible chat completions endpoint.
+pub async fn chat_openai_stream<F>(
+    cfg: &OpenAiCompatConfig,
+    messages: &[ChatMessage],
+    mut on_chunk: F,
+) -> Result<String>
+where
+    F: FnMut(&str) + Send,
+{
+    let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
+    let body = serde_json::json!({
+        "model": cfg.model,
+        "stream": true,
+        "temperature": 0.4,
+        "messages": messages,
+    });
+
+    let client = build_http_client(60)?;
+    let mut req_builder = client.post(&url).json(&body);
+    if !cfg.api_key.trim().is_empty() {
+        req_builder = req_builder.bearer_auth(&cfg.api_key);
+    }
+    let resp = req_builder
+        .send()
+        .await
+        .context("无法连接到 AI 接口，请检查网络或 Base URL")?;
+    let status = resp.status();
+    if !status.is_success() {
+        let err_body = resp.text().await.unwrap_or_default();
+        let snippet: String = err_body.chars().take(180).collect();
+        anyhow::bail!("HTTP {status}: {snippet}");
     }
 
     let mut stream = resp.bytes_stream();

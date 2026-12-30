@@ -66,6 +66,11 @@ export interface TranslatedImageState {
   note: string | null;
 }
 
+export interface ChatMessage {
+  role: "system" | "user" | "assistant";
+  content: string;
+}
+
 export interface AppSettings {
   target_lang: string;
   engine_mode: string;
@@ -120,6 +125,7 @@ export const ipc = {
       sourceLang,
       targetLang,
     }),
+  aiChat: (messages: ChatMessage[]) => invoke<string>("ai_chat", { messages }),
   getSettings: () => invoke<AppSettings>("get_settings"),
   saveSettings: (settings: AppSettings) =>
     invoke<string[]>("save_settings", { settings }),

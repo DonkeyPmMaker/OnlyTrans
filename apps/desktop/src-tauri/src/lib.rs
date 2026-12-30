@@ -4,7 +4,7 @@ mod tray;
 use base64::Engine as _;
 use image::RgbaImage;
 use image_ops::{crop_rgba, decode_qr_codes, encode_bmp, encode_png, sample_block_style, Rect};
-use ocr_engine::{BBox, OcrWorkerClient};
+use ocr_engine::{merge_same_line_blocks, BBox, OcrWorkerClient};
 use platform_capture::{
     capture_all_monitors, list_monitors, list_visible_windows, monitor_at_point, MonitorInfo,
     WindowInfo,
@@ -21,8 +21,8 @@ use tauri::{
     AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
 use translator_core::{
-    is_local_endpoint, test_openai_connection, translate_blocks_batch, translate_openai_stream,
-    BatchBlockInput, OpenAiCompatConfig, TranslateRequest,
+    chat_openai_stream, is_local_endpoint, test_openai_connection, translate_blocks_batch,
+    translate_openai_stream, BatchBlockInput, ChatMessage, OpenAiCompatConfig, TranslateRequest,
 };
 use uuid::Uuid;
 
@@ -1043,12 +1043,12 @@ async fn capture_commit(
                 return Ok(resp);
             }
 
-            // Use tight line-level OCR blocks for visual in-place replacement so we don't cover
-            // unrelated UI icons, margins, or whitespace with giant merged rectangles!
+            // Merge inline fragments on the same horizontal line (e.g. code badges inside a sentence)
+            // while keeping separate table columns distinct, so translations never collide mid-sentence!
             let visual_blocks = if ocr_result.blocks.is_empty() {
                 ocr_result.merged_blocks
             } else {
-                ocr_result.blocks
+                merge_same_line_blocks(ocr_result.blocks)
             };
 
             if visual_blocks.is_empty() {
@@ -1217,6 +1217,62 @@ async fn translate_text(
 
     tauri::async_runtime::spawn(async move {
         let res = translate_openai_stream(&cfg, &req, |chunk| {
+            let _ = app_clone.emit(
+                "translate://chunk",
+                TranslateChunkEvent {
+                    task_id: tid.clone(),
+                    chunk: chunk.to_string(),
+                    done: false,
+                    error: None,
+                },
+            );
+        })
+        .await;
+
+        let done_evt = match res {
+            Ok(_) => TranslateChunkEvent {
+                task_id: tid,
+                chunk: String::new(),
+                done: true,
+                error: None,
+            },
+            Err(e) => TranslateChunkEvent {
+                task_id: tid,
+                chunk: String::new(),
+                done: true,
+                error: Some(e.to_string()),
+            },
+        };
+        let _ = app_clone.emit("translate://chunk", done_evt);
+    });
+
+    Ok(task_id)
+}
+
+#[tauri::command]
+async fn ai_chat(
+    app: AppHandle,
+    state: tauri::State<'_, Arc<AppState>>,
+    messages: Vec<ChatMessage>,
+) -> Result<String, String> {
+    let task_id = Uuid::new_v4().to_string();
+    let settings = state.settings.lock().map_err(|e| e.to_string())?.clone();
+    let api_key = get_secret("openai_compat").ok().flatten().unwrap_or_default();
+    if api_key.trim().is_empty() && !is_local_endpoint(&settings.openai_base_url) {
+        return Err("请先在「设置」中配置 AI API Key（本地 Ollama 除外）".into());
+    }
+
+    let cfg = OpenAiCompatConfig {
+        provider_id: "openai_compat".into(),
+        base_url: settings.openai_base_url,
+        api_key,
+        model: settings.openai_model,
+    };
+
+    let app_clone = app.clone();
+    let tid = task_id.clone();
+    tauri::async_runtime::spawn(async move {
+        let res = chat_openai_stream(&cfg, &messages, |chunk| {
             let _ = app_clone.emit(
                 "translate://chunk",
                 TranslateChunkEvent {
@@ -1515,6 +1571,7 @@ pub fn run() {
             get_capture_session,
             selection_read,
             translate_text,
+            ai_chat,
             get_settings,
             save_settings,
             set_api_key,
