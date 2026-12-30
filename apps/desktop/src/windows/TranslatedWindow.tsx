@@ -8,6 +8,7 @@ import {
 } from "../lib/overlayRenderer";
 
 export function TranslatedWindow({ imageId }: { imageId: string }) {
+  const [activeImageId, setActiveImageId] = useState(imageId);
   const [data, setData] = useState<TranslatedImageState | null>(null);
   const [showOriginal, setShowOriginal] = useState(false);
   const [viewMode, setViewMode] = useState<"overlay" | "text">("overlay");
@@ -18,6 +19,8 @@ export function TranslatedWindow({ imageId }: { imageId: string }) {
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
+  const activeIdRef = useRef(activeImageId);
+  activeIdRef.current = activeImageId;
 
   const flashToast = (msg: string) => {
     setToast(msg);
@@ -27,23 +30,43 @@ export function TranslatedWindow({ imageId }: { imageId: string }) {
   };
 
   useEffect(() => {
-    // Show hidden transparent window ONLY after React mounts and paints 2 frames -> ZERO flash!
-    requestAnimationFrame(() => {
+    const unlistenInit = listen<string>("translated://init", (ev) => {
+      const nextId = ev.payload;
+      activeIdRef.current = nextId;
+      setActiveImageId(nextId);
+      setData(null);
+      setShowOriginal(false);
+      setViewMode("overlay");
+      setOpacity(1);
+      setToast(null);
+      void ipc.getTranslatedResult(nextId).then((res) => {
+        if (res && activeIdRef.current === nextId) setData(res);
+      });
       requestAnimationFrame(() => {
-        const win = getCurrentWindow();
-        void win.show().then(() => win.setFocus());
+        requestAnimationFrame(() => {
+          const win = getCurrentWindow();
+          void win.show().then(() => win.setFocus());
+        });
       });
     });
 
-    void ipc.getTranslatedResult(imageId).then((res) => {
-      if (res) setData(res);
-    });
-
-    const unlisten = listen<TranslatedImageState>("translated://ready", (ev) => {
-      if (ev.payload.image_id === imageId) {
+    const unlistenReady = listen<TranslatedImageState>("translated://ready", (ev) => {
+      if (ev.payload.image_id === activeIdRef.current) {
         setData(ev.payload);
       }
     });
+
+    if (imageId) {
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          const win = getCurrentWindow();
+          void win.show().then(() => win.setFocus());
+        });
+      });
+      void ipc.getTranslatedResult(imageId).then((res) => {
+        if (res) setData(res);
+      });
+    }
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -64,7 +87,8 @@ export function TranslatedWindow({ imageId }: { imageId: string }) {
     return () => {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
-      void unlisten.then((fn) => fn());
+      void unlistenInit.then((fn) => fn());
+      void unlistenReady.then((fn) => fn());
     };
   }, [imageId]);
 
@@ -130,6 +154,10 @@ export function TranslatedWindow({ imageId }: { imageId: string }) {
     }
   };
 
+  if (!activeImageId) {
+    return null;
+  }
+
   const isLoading = !data || data.status === "loading";
   const allTranslatedText = data?.translated_blocks.map((b) => b.dst).join("\n") ?? "";
 
@@ -154,7 +182,7 @@ export function TranslatedWindow({ imageId }: { imageId: string }) {
         <div className="trans-frameless-stage" ref={stageRef}>
           <img
             ref={imgRef}
-            src={captureFrameUrl(imageId)}
+            src={captureFrameUrl(activeImageId)}
             crossOrigin="anonymous"
             alt="Translated capture"
             draggable={false}

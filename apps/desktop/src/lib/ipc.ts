@@ -28,6 +28,7 @@ export interface CaptureSessionPayload {
   windows: WindowInfo[];
   image_width: number;
   image_height: number;
+  is_cursor_monitor?: boolean;
 }
 
 export interface BBox {

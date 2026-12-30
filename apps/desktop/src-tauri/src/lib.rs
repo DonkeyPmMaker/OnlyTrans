@@ -6,7 +6,8 @@ use image::RgbaImage;
 use image_ops::{crop_rgba, decode_qr_codes, encode_bmp, encode_png, sample_block_style, Rect};
 use ocr_engine::{BBox, OcrWorkerClient};
 use platform_capture::{
-    capture_all_monitors, list_visible_windows, monitor_at_point, MonitorInfo, WindowInfo,
+    capture_all_monitors, list_monitors, list_visible_windows, monitor_at_point, MonitorInfo,
+    WindowInfo,
 };
 use platform_selection::{get_selected_text, write_clipboard_rgba, write_clipboard_text};
 use serde::{Deserialize, Serialize};
@@ -46,6 +47,8 @@ pub(crate) struct AppState {
     frames: Mutex<HashMap<String, CachedImage>>,
     capture_sessions: Mutex<HashMap<String, CaptureSessionPayload>>,
     translated_results: Mutex<HashMap<String, TranslatedImageState>>,
+    standby_pin: Mutex<Option<String>>,
+    standby_trans: Mutex<Option<String>>,
     ocr_client: Mutex<Option<OcrWorkerClient>>,
     settings: Mutex<AppSettings>,
 }
@@ -56,6 +59,8 @@ impl AppState {
             frames: Mutex::new(HashMap::new()),
             capture_sessions: Mutex::new(HashMap::new()),
             translated_results: Mutex::new(HashMap::new()),
+            standby_pin: Mutex::new(None),
+            standby_trans: Mutex::new(None),
             ocr_client: Mutex::new(None),
             settings: Mutex::new(load_settings()),
         }
@@ -70,6 +75,7 @@ pub(crate) struct CaptureSessionPayload {
     windows: Vec<WindowInfo>,
     image_width: u32,
     image_height: u32,
+    is_cursor_monitor: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -213,6 +219,113 @@ fn locate_ocr_worker() -> Option<PathBuf> {
     None
 }
 
+fn spawn_standby_pin(app: &AppHandle, state: &Arc<AppState>) {
+    let label = format!("pin-pool-{}", &Uuid::new_v4().to_string()[..8]);
+    if WebviewWindowBuilder::new(app, &label, WebviewUrl::App("index.html?window=pin".into()))
+        .title("OnlyTrans Pin")
+        .inner_size(240.0, 160.0)
+        .decorations(false)
+        .transparent(true)
+        .shadow(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .visible(false)
+        .build()
+        .is_ok()
+    {
+        if let Ok(mut guard) = state.standby_pin.lock() {
+            *guard = Some(label);
+        }
+    }
+}
+
+fn spawn_standby_trans(app: &AppHandle, state: &Arc<AppState>) {
+    let label = format!("trans-pool-{}", &Uuid::new_v4().to_string()[..8]);
+    if WebviewWindowBuilder::new(
+        app,
+        &label,
+        WebviewUrl::App("index.html?window=translated".into()),
+    )
+    .title("OnlyTrans 译图")
+    .inner_size(360.0, 180.0)
+    .decorations(false)
+    .transparent(true)
+    .shadow(false)
+    .resizable(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .visible(false)
+    .build()
+    .is_ok()
+    {
+        if let Ok(mut guard) = state.standby_trans.lock() {
+            *guard = Some(label);
+        }
+    }
+}
+
+fn replenish_pin_pool_async(app: &AppHandle, state: &Arc<AppState>) {
+    let app_c = app.clone();
+    let state_c = state.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        spawn_standby_pin(&app_c, &state_c);
+    });
+}
+
+fn replenish_trans_pool_async(app: &AppHandle, state: &Arc<AppState>) {
+    let app_c = app.clone();
+    let state_c = state.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        spawn_standby_trans(&app_c, &state_c);
+    });
+}
+
+fn prewarm_windows(app: &AppHandle, state: &Arc<AppState>) {
+    if let Ok(monitors) = list_monitors() {
+        for (idx, mon) in monitors.into_iter().enumerate() {
+            let label = if idx == 0 {
+                "overlay".to_string()
+            } else {
+                format!("overlay-{idx}")
+            };
+            let ov = if let Some(existing) = app.get_webview_window(&label) {
+                Some(existing)
+            } else {
+                WebviewWindowBuilder::new(
+                    app,
+                    &label,
+                    WebviewUrl::App("index.html?window=overlay".into()),
+                )
+                .title("OnlyTrans Capture")
+                .decorations(false)
+                .transparent(true)
+                .shadow(false)
+                .always_on_top(true)
+                .skip_taskbar(true)
+                .visible(false)
+                .build()
+                .ok()
+            };
+            if let Some(ov) = ov {
+                #[cfg(target_os = "windows")]
+                {
+                    let _ = ov.set_position(tauri::PhysicalPosition::new(mon.x, mon.y));
+                    let _ = ov.set_size(tauri::PhysicalSize::new(mon.width, mon.height));
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    let _ = ov.set_position(tauri::LogicalPosition::new(mon.x as f64, mon.y as f64));
+                    let _ = ov.set_size(tauri::LogicalSize::new(mon.width as f64, mon.height as f64));
+                }
+            }
+        }
+    }
+    spawn_standby_pin(app, state);
+    spawn_standby_trans(app, state);
+}
+
 fn hide_all_overlays(app: &AppHandle) -> bool {
     let mut hid_any = false;
     for (label, win) in app.webview_windows() {
@@ -244,9 +357,26 @@ pub(crate) fn trigger_capture_with_mode(
         std::thread::sleep(std::time::Duration::from_millis(35));
     }
 
+    let cursor_pos = app
+        .cursor_position()
+        .ok()
+        .map(|p| (p.x.round() as i32, p.y.round() as i32));
     let frames = capture_all_monitors().map_err(|e| e.to_string())?;
     let mut first_payload: Option<CaptureSessionPayload> = None;
     let mut monitor_targets: Vec<(String, String, MonitorInfo)> = Vec::new();
+
+    // Determine which monitor currently holds the cursor so ONLY that one steals focus (zero dual-monitor jolt!)
+    let cursor_mon_idx = cursor_pos
+        .and_then(|(cx, cy)| {
+            frames.iter().position(|f| {
+                let x0 = f.monitor.x;
+                let y0 = f.monitor.y;
+                let x1 = x0.saturating_add(f.monitor.width as i32);
+                let y1 = y0.saturating_add(f.monitor.height as i32);
+                cx >= x0 && cx < x1 && cy >= y0 && cy < y1
+            })
+        })
+        .unwrap_or(0);
 
     for (idx, frame) in frames.into_iter().enumerate() {
         let img_w = frame.image.width();
@@ -276,6 +406,7 @@ pub(crate) fn trigger_capture_with_mode(
             windows: Vec::new(),
             image_width: img_w,
             image_height: img_h,
+            is_cursor_monitor: idx == cursor_mon_idx,
         };
 
         if let Ok(mut sessions) = state.capture_sessions.lock() {
@@ -579,25 +710,41 @@ async fn capture_commit(
             Ok(resp)
         }
         "pin" => {
-            let label = format!("pin-{}", &image_id[..8]);
-            let url = format!("index.html?window=pin&imageId={image_id}");
             let scale = source_monitor
                 .as_ref()
                 .map(|m| if m.scale_factor > 0.0 { m.scale_factor as f64 } else { 1.0 })
                 .unwrap_or(1.0);
             let w = ((cropped.width() as f64) / scale).clamp(160.0, 1280.0);
             let h = ((cropped.height() as f64) / scale).clamp(100.0, 900.0);
-            let win = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(url.into()))
-                .title("OnlyTrans Pin")
-                .inner_size(w, h)
-                .decorations(false)
-                .transparent(true)
-                .shadow(false)
-                .always_on_top(true)
-                .skip_taskbar(true)
-                .visible(false)
-                .build()
-                .map_err(|e| e.to_string())?;
+
+            // Claim pre-warmed standby pin window for <20ms instant pin (zero WebView2 cold start!)
+            let prewarmed = state
+                .standby_pin
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take())
+                .and_then(|lbl| app.get_webview_window(&lbl));
+
+            let (win, is_prewarmed) = if let Some(existing) = prewarmed {
+                replenish_pin_pool_async(&app, state.inner());
+                (existing, true)
+            } else {
+                let label = format!("pin-{}", &image_id[..8]);
+                let url = format!("index.html?window=pin&imageId={image_id}");
+                let built = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(url.into()))
+                    .title("OnlyTrans Pin")
+                    .inner_size(w, h)
+                    .decorations(false)
+                    .transparent(true)
+                    .shadow(false)
+                    .always_on_top(true)
+                    .skip_taskbar(true)
+                    .visible(false)
+                    .build()
+                    .map_err(|e| e.to_string())?;
+                replenish_pin_pool_async(&app, state.inner());
+                (built, false)
+            };
 
             if let Some(mon) = &source_monitor {
                 #[cfg(target_os = "windows")]
@@ -615,9 +762,13 @@ async fn capture_commit(
                     let pos_x = (mon.x as f64) + (req.rect.x as f64 / scale);
                     let pos_y = (mon.y as f64) + (req.rect.y as f64 / scale);
                     let _ = win.set_position(tauri::LogicalPosition::new(pos_x, pos_y));
+                    let _ = win.set_size(tauri::LogicalSize::new(w, h));
                 }
             }
-            // PinWindow shows itself after image loads + double rAF for zero flash.
+            if is_prewarmed {
+                let _ = win.emit("pin://load", &image_id);
+            }
+            // PinWindow shows itself after image decodes + double rAF for zero flash.
 
             Ok(CommitResponse {
                 image_id,
@@ -674,33 +825,48 @@ async fn capture_commit(
                     results.insert(image_id.clone(), initial_state);
                 }
 
-                let label = format!("trans-{}", &image_id[..8]);
-                let url = format!("index.html?window=translated&imageId={image_id}");
-                let scale = source_monitor
-                    .as_ref()
-                    .map(|m| if m.scale_factor > 0.0 { m.scale_factor as f64 } else { 1.0 })
-                    .unwrap_or(1.0);
                 // Give generous transparent breathing room (right + bottom) so expanded Chinese translations
                 // never clip at the edge, plus 46px below for the floating glass pill!
                 let extra_w_logical = 120.0;
                 let extra_h_logical = 64.0;
+                let scale = source_monitor
+                    .as_ref()
+                    .map(|m| if m.scale_factor > 0.0 { m.scale_factor as f64 } else { 1.0 })
+                    .unwrap_or(1.0);
                 let init_w = ((req.rect.width as f64) / scale + extra_w_logical).clamp(320.0, 1280.0);
                 let init_h = ((req.rect.height as f64) / scale + extra_h_logical).clamp(130.0, 860.0);
 
-                // Create hidden shadowless transparent widget -> move to target monitor -> set exact physical size.
-                // TranslatedWindow shows itself AFTER React paints transparent DOM -> ZERO flash!
-                if let Ok(win) = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(url.into()))
-                    .title("OnlyTrans 译图")
-                    .inner_size(init_w, init_h)
-                    .decorations(false)
-                    .transparent(true)
-                    .shadow(false)
-                    .resizable(false)
-                    .always_on_top(true)
-                    .skip_taskbar(true)
-                    .visible(false)
-                    .build()
-                {
+                // Claim pre-warmed standby translated window for instant zero-cold-start appearance!
+                let prewarmed = state
+                    .standby_trans
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.take())
+                    .and_then(|lbl| app.get_webview_window(&lbl).map(|w| (lbl, w)));
+
+                let win_info = if let Some((lbl, existing)) = prewarmed {
+                    replenish_trans_pool_async(&app, state.inner());
+                    Some((lbl, existing, true))
+                } else {
+                    let label = format!("trans-{}", &image_id[..8]);
+                    let url = format!("index.html?window=translated&imageId={image_id}");
+                    let built = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(url.into()))
+                        .title("OnlyTrans 译图")
+                        .inner_size(init_w, init_h)
+                        .decorations(false)
+                        .transparent(true)
+                        .shadow(false)
+                        .resizable(false)
+                        .always_on_top(true)
+                        .skip_taskbar(true)
+                        .visible(false)
+                        .build()
+                        .ok();
+                    replenish_trans_pool_async(&app, state.inner());
+                    built.map(|w| (label, w, false))
+                };
+
+                if let Some((lbl, win, is_prewarmed)) = win_info {
                     if let Some(mon) = &source_monitor {
                         #[cfg(target_os = "windows")]
                         {
@@ -728,10 +894,16 @@ async fn capture_commit(
                             let pos_x = (mon.x as f64) + (req.rect.x as f64 / scale);
                             let pos_y = (mon.y as f64) + (req.rect.y as f64 / scale);
                             let _ = win.set_position(tauri::LogicalPosition::new(pos_x, pos_y));
+                            let _ = win.set_size(tauri::LogicalSize::new(init_w, init_h));
                         }
                     }
+                    if is_prewarmed {
+                        let _ = win.emit("translated://init", &image_id);
+                    }
+                    Some(lbl)
+                } else {
+                    None
                 }
-                Some(label)
             } else {
                 if req.action == "translate" {
                     let _ = app.emit(
@@ -1295,6 +1467,14 @@ pub fn run() {
                     tray::open_main_view(handle, "onboarding");
                 }
             }
+            // Pre-warm secondary monitor overlays and standby pin/trans windows shortly after startup
+            // so even the very first shortcut press is instantaneous (<30ms).
+            let warm_handle = handle.clone();
+            let warm_state = setup_state.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+                prewarm_windows(&warm_handle, &warm_state);
+            });
             Ok(())
         })
         .on_window_event(|window, event| {

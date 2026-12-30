@@ -296,6 +296,7 @@ export function OverlayWindow() {
   }, [shapes, draftShape, rect, session]);
 
   // Decode image + wait 2 animation frames BEFORE showing window -> ZERO black flash!
+  // Only focus the monitor currently holding the cursor -> ZERO dual-monitor focus-fight jolt!
   const handleImageLoaded = async () => {
     const img = imgRef.current;
     if (img && typeof img.decode === "function") {
@@ -305,11 +306,16 @@ export function OverlayWindow() {
         // fallback if decode rejects
       }
     }
+    const shouldFocus = session?.is_cursor_monitor !== false;
     setImageReady(true);
     requestAnimationFrame(() => {
       requestAnimationFrame(() => {
         const win = getCurrentWindow();
-        void win.show().then(() => win.setFocus());
+        if (shouldFocus) {
+          void win.show().then(() => win.setFocus());
+        } else {
+          void win.show();
+        }
       });
     });
   };
@@ -565,6 +571,11 @@ export function OverlayWindow() {
   return (
     <div
       className="overlay-root"
+      onMouseEnter={() => {
+        if (imageReady) {
+          void getCurrentWindow().setFocus();
+        }
+      }}
       onMouseDown={handleRootMouseDown}
       onMouseMove={handleRootMouseMove}
       onMouseUp={handleRootMouseUp}
