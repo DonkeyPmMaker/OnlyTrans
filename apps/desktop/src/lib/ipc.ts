@@ -28,6 +28,7 @@ export interface CaptureSessionPayload {
   windows: WindowInfo[];
   image_width: number;
   image_height: number;
+  is_cursor_monitor?: boolean;
 }
 
 export interface BBox {
@@ -65,6 +66,11 @@ export interface TranslatedImageState {
   note: string | null;
 }
 
+export interface ChatMessage {
+  role: "system" | "user" | "assistant";
+  content: string;
+}
+
 export interface AppSettings {
   target_lang: string;
   engine_mode: string;
@@ -74,6 +80,7 @@ export interface AppSettings {
   openai_base_url: string;
   openai_model: string;
   hotkey_capture: string;
+  hotkey_pin: string;
   hotkey_image_translate: string;
   hotkey_selection_translate: string;
   hotkey_silent_ocr: string;
@@ -92,7 +99,7 @@ export function captureFrameUrl(frameId: string): string {
 }
 
 export const ipc = {
-  captureStart: (mode?: "area" | "image_translate" | "ocr") =>
+  captureStart: (mode?: "area" | "pin" | "image_translate" | "ocr") =>
     invoke<CaptureSessionPayload>("capture_start", { mode }),
   captureCancel: () => invoke<void>("capture_cancel"),
   getCaptureSession: (frameId: string) =>
@@ -118,9 +125,12 @@ export const ipc = {
       sourceLang,
       targetLang,
     }),
+  aiChat: (messages: ChatMessage[]) => invoke<string>("ai_chat", { messages }),
   getSettings: () => invoke<AppSettings>("get_settings"),
   saveSettings: (settings: AppSettings) =>
     invoke<string[]>("save_settings", { settings }),
+  pauseHotkeys: () => invoke<void>("pause_hotkeys"),
+  resumeHotkeys: () => invoke<string[]>("resume_hotkeys"),
   setApiKey: (providerId: string, apiKey: string) =>
     invoke<void>("set_api_key", { providerId, apiKey }),
   hasApiKey: (providerId: string) =>
@@ -147,6 +157,8 @@ export const ipc = {
     invoke<TranslatedImageState | null>("get_translated_result", { imageId }),
   completeOnboarding: () => invoke<void>("complete_onboarding"),
   openMainView: (view: string) => invoke<void>("open_main_view", { view }),
+  triggerSelectionTranslate: () => invoke<void>("trigger_selection_translate_cmd"),
+  quitApp: () => invoke<void>("quit_app"),
   copyCachedImage: (imageId: string) =>
     invoke<void>("copy_cached_image", { imageId }),
   saveCachedImage: (imageId: string) =>

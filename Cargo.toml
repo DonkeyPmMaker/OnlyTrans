@@ -31,3 +31,16 @@ rqrr = "0.9"
 xcap = "0.3"
 keyring = { version = "3", features = ["apple-native", "windows-native"] }
 dirs = "6"
+
+# Keep screen capture & image encoding at release speed even during `tauri dev`
+[profile.dev.package.image]
+opt-level = 3
+
+[profile.dev.package.xcap]
+opt-level = 3
+
+[profile.dev.package.image-ops]
+opt-level = 3
+
+[profile.dev.package.platform-capture]
+opt-level = 3

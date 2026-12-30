@@ -39,6 +39,7 @@ pub struct AppSettings {
     pub openai_base_url: String,
     pub openai_model: String,
     pub hotkey_capture: String,
+    pub hotkey_pin: String,
     pub hotkey_image_translate: String,
     pub hotkey_selection_translate: String,
     pub hotkey_silent_ocr: String,
@@ -47,7 +48,7 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            target_lang: "zh-CN".into(),
+            target_lang: "auto".into(),
             engine_mode: "openai".into(),
             onboarding_done: false,
             overlay_font_size: 15,
@@ -55,6 +56,7 @@ impl Default for AppSettings {
             openai_base_url: "https://api.openai.com/v1".into(),
             openai_model: "gpt-4o-mini".into(),
             hotkey_capture: "Alt+1".into(),
+            hotkey_pin: "Alt+2".into(),
             hotkey_image_translate: "Alt+I".into(),
             hotkey_selection_translate: "Alt+D".into(),
             hotkey_silent_ocr: "Alt+C".into(),
@@ -256,7 +258,8 @@ mod tests {
     fn deserializes_partial_settings_with_defaults() {
         let parsed: AppSettings = serde_json::from_str(r#"{"openai_model":"gpt-4.1"}"#).unwrap();
         assert_eq!(parsed.openai_model, "gpt-4.1");
-        assert_eq!(parsed.target_lang, "zh-CN");
+        assert_eq!(parsed.target_lang, "auto");
         assert_eq!(parsed.hotkey_capture, "Alt+1");
+        assert_eq!(parsed.hotkey_pin, "Alt+2");
     }
 }

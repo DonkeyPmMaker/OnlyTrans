@@ -15,8 +15,8 @@
       {
         "label": "main",
         "title": "OnlyTrans",
-        "width": 580,
-        "height": 540,
+        "width": 610,
+        "height": 576,
         "resizable": false,
         "decorations": false,
         "transparent": true,
@@ -65,6 +65,35 @@
         "alwaysOnTop": true,
         "skipTaskbar": true,
         "visible": false
+      },
+      {
+        "label": "tray-menu",
+        "title": "OnlyTrans Menu",
+        "url": "index.html?window=tray",
+        "width": 324,
+        "height": 420,
+        "resizable": false,
+        "decorations": false,
+        "transparent": true,
+        "shadow": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "visible": false
+      },
+      {
+        "label": "splash",
+        "title": "OnlyTrans",
+        "url": "index.html?window=splash",
+        "width": 344,
+        "height": 246,
+        "resizable": false,
+        "decorations": false,
+        "transparent": true,
+        "shadow": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "center": true,
+        "visible": false
       }
     ],
     "security": {
@@ -78,6 +107,16 @@
       "icons/icon.png",
       "icons/icon.ico"
     ],
+    "windows": {
+      "nsis": {
+        "languages": ["SimpChinese", "English"],
+        "displayLanguageSelector": false,
+        "installMode": "currentUser",
+        "installerIcon": "icons/icon.ico",
+        "sidebarImage": "icons/nsis-sidebar.bmp",
+        "headerImage": "icons/nsis-header.bmp"
+      }
+    },
     "externalBin": ["binaries/ocr-worker"]
   }
 }

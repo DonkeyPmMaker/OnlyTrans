@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { getCurrentWindow } from "@tauri-apps/api/window";
-import { ipc } from "../lib/ipc";
+import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
+import { ChatMessage, ipc } from "../lib/ipc";
 
 interface SelectionOpenEvent {
   text: string;
@@ -16,6 +16,7 @@ interface TranslateChunkEvent {
 }
 
 const TARGET_LANGS = [
+  { code: "auto", label: "智能互译（中 ↔ 英）" },
   { code: "zh-CN", label: "简体中文" },
   { code: "en", label: "English" },
   { code: "ja", label: "日本語" },
@@ -25,16 +26,26 @@ const TARGET_LANGS = [
   { code: "de", label: "Deutsch" },
 ];
 
+const QUICK_CHIPS = ["解释一下", "更地道表达", "举个例句"];
+
 export function SelectionWindow() {
   const [sourceText, setSourceText] = useState("");
-  const [targetLang, setTargetLang] = useState("zh-CN");
+  const [targetLang, setTargetLang] = useState("auto");
   const [translated, setTranslated] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [pinned, setPinned] = useState(false);
   const [copied, setCopied] = useState(false);
 
+  // Follow-up AI chat inside selection popup
+  const [chatOpen, setChatOpen] = useState(false);
+  const [chatHistory, setChatHistory] = useState<ChatMessage[]>([]);
+  const [chatInput, setChatInput] = useState("");
+  const [chatStreaming, setChatStreaming] = useState(false);
+
   const activeTaskIdRef = useRef<string | null>(null);
+  const chatTaskIdRef = useRef<string | null>(null);
+  const chatEndRef = useRef<HTMLDivElement | null>(null);
   const pinnedRef = useRef(false);
   pinnedRef.current = pinned;
 
@@ -55,25 +66,64 @@ export function SelectionWindow() {
 
   useEffect(() => {
     const unlistenOpen = listen<SelectionOpenEvent>("selection://open", (ev) => {
+      const lang = ev.payload.target_lang || "auto";
+      chatTaskIdRef.current = null;
       setSourceText(ev.payload.text);
-      setTargetLang(ev.payload.target_lang || "zh-CN");
-      void runTranslate(ev.payload.text, ev.payload.target_lang || "zh-CN");
+      setTargetLang(lang);
+      setChatOpen(false);
+      setChatHistory([]);
+      setChatInput("");
+      setChatStreaming(false);
+      void getCurrentWindow().setSize(new LogicalSize(400, 260));
+      void runTranslate(ev.payload.text, lang);
     });
 
     const unlistenChunk = listen<TranslateChunkEvent>("translate://chunk", (ev) => {
-      if (!activeTaskIdRef.current || ev.payload.task_id !== activeTaskIdRef.current) {
+      if (activeTaskIdRef.current && ev.payload.task_id === activeTaskIdRef.current) {
+        if (ev.payload.error) {
+          setError(ev.payload.error);
+          setLoading(false);
+          return;
+        }
+        if (ev.payload.chunk) {
+          setTranslated((prev) => prev + ev.payload.chunk);
+        }
+        if (ev.payload.done) {
+          setLoading(false);
+        }
         return;
       }
-      if (ev.payload.error) {
-        setError(ev.payload.error);
-        setLoading(false);
-        return;
-      }
-      if (ev.payload.chunk) {
-        setTranslated((prev) => prev + ev.payload.chunk);
-      }
-      if (ev.payload.done) {
-        setLoading(false);
+
+      if (chatTaskIdRef.current && ev.payload.task_id === chatTaskIdRef.current) {
+        if (ev.payload.error) {
+          setChatHistory((prev) => {
+            const next = [...prev];
+            if (next.length > 0 && next[next.length - 1].role === "assistant") {
+              next[next.length - 1] = {
+                role: "assistant",
+                content: `请求失败：${ev.payload.error}`,
+              };
+            }
+            return next;
+          });
+          setChatStreaming(false);
+          return;
+        }
+        if (ev.payload.chunk) {
+          setChatHistory((prev) => {
+            const next = [...prev];
+            if (next.length > 0 && next[next.length - 1].role === "assistant") {
+              next[next.length - 1] = {
+                role: "assistant",
+                content: next[next.length - 1].content + ev.payload.chunk,
+              };
+            }
+            return next;
+          });
+        }
+        if (ev.payload.done) {
+          setChatStreaming(false);
+        }
       }
     });
 
@@ -100,6 +150,57 @@ export function SelectionWindow() {
     };
   }, []);
 
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [chatHistory]);
+
+  const toggleChat = async () => {
+    const nextOpen = !chatOpen;
+    setChatOpen(nextOpen);
+    if (nextOpen) {
+      setPinned(true);
+      try {
+        await getCurrentWindow().setSize(new LogicalSize(420, 420));
+      } catch {
+        // ignore
+      }
+    } else {
+      try {
+        await getCurrentWindow().setSize(new LogicalSize(400, 260));
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  const sendFollowUp = async (prompt: string) => {
+    const q = prompt.trim();
+    if (!q || chatStreaming) return;
+
+    const systemMsg: ChatMessage = {
+      role: "system",
+      content: `You are OnlyTrans, a concise bilingual AI assistant. The user selected text and translated it.\n\n[Selected Text]\n${sourceText}\n\n[Translation]\n${translated}\n\nAnswer follow-up questions concisely in the user's language.`,
+    };
+    const userMsg: ChatMessage = { role: "user", content: q };
+    setChatHistory((prev) => [...prev, userMsg, { role: "assistant", content: "" }]);
+    setChatInput("");
+    setChatStreaming(true);
+
+    try {
+      const taskId = await ipc.aiChat([systemMsg, ...chatHistory, userMsg]);
+      chatTaskIdRef.current = taskId;
+    } catch (e) {
+      setChatHistory((prev) => {
+        const next = [...prev];
+        if (next.length > 0) {
+          next[next.length - 1] = { role: "assistant", content: `发送失败：${String(e)}` };
+        }
+        return next;
+      });
+      setChatStreaming(false);
+    }
+  };
+
   const handleCopy = async () => {
     if (!translated.trim()) return;
     try {
@@ -115,8 +216,9 @@ export function SelectionWindow() {
     <div className="selection-card">
       <div
         className="selection-bar"
+        data-tauri-drag-region
         onMouseDown={(e) => {
-          if ((e.target as HTMLElement).closest("button, select")) return;
+          if (e.button !== 0 || (e.target as HTMLElement).closest("button, select")) return;
           void getCurrentWindow().startDragging();
         }}
       >
@@ -172,13 +274,69 @@ export function SelectionWindow() {
             <span>正在翻译...</span>
           </div>
         ) : null}
+
+        {chatOpen && (
+          <div className="selection-chat-section">
+            {chatHistory.length === 0 ? (
+              <div className="chat-quick-chips">
+                {QUICK_CHIPS.map((c) => (
+                  <button
+                    key={c}
+                    className="chip-btn"
+                    disabled={chatStreaming}
+                    onClick={() => void sendFollowUp(c)}
+                  >
+                    {c}
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <div className="selection-chat-list">
+                {chatHistory.map((m, idx) => (
+                  <div key={idx} className={`chat-bubble ${m.role}`}>
+                    {m.content || (chatStreaming && idx === chatHistory.length - 1 ? "..." : "")}
+                  </div>
+                ))}
+              </div>
+            )}
+            <div ref={chatEndRef} />
+          </div>
+        )}
       </div>
+
+      {chatOpen && (
+        <form
+          className="chat-input-bar compact"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void sendFollowUp(chatInput);
+          }}
+        >
+          <input
+            autoFocus
+            value={chatInput}
+            onChange={(e) => setChatInput(e.target.value)}
+            placeholder="继续追问 AI...（回车发送）"
+            disabled={chatStreaming}
+          />
+          <button type="submit" className="dock-btn active" disabled={chatStreaming || !chatInput.trim()}>
+            {chatStreaming ? "..." : "发送"}
+          </button>
+        </form>
+      )}
 
       <div className="selection-footer">
         <span className="selection-hint">
           {pinned ? "已固定 · Esc 隐藏" : "点外部或 Esc 自动隐藏"}
         </span>
         <div className="row">
+          <button
+            className={chatOpen ? "dock-btn active" : "dock-btn"}
+            disabled={!sourceText}
+            onClick={() => void toggleChat()}
+          >
+            问 AI
+          </button>
           <button
             className="dock-btn"
             disabled={loading || !sourceText}

@@ -1,23 +1,43 @@
 import React, { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { getCurrentWindow } from "@tauri-apps/api/window";
-import { captureFrameUrl, ipc, TranslatedImageState } from "../lib/ipc";
+import { getCurrentWindow, LogicalSize, PhysicalSize } from "@tauri-apps/api/window";
+import { captureFrameUrl, ChatMessage, ipc, TranslatedImageState } from "../lib/ipc";
 import {
   compositeTranslatedImagePng,
   computeAutoFitFontSize,
 } from "../lib/overlayRenderer";
 
+interface TranslateChunkEvent {
+  task_id: string;
+  chunk: string;
+  done: boolean;
+  error: string | null;
+}
+
+const QUICK_PROMPTS = ["解释这段内容", "总结要点", "润色成更地道的表达"];
+
 export function TranslatedWindow({ imageId }: { imageId: string }) {
+  const [activeImageId, setActiveImageId] = useState(imageId);
   const [data, setData] = useState<TranslatedImageState | null>(null);
   const [showOriginal, setShowOriginal] = useState(false);
-  const [viewMode, setViewMode] = useState<"overlay" | "text">("overlay");
+  const [viewMode, setViewMode] = useState<"overlay" | "text" | "chat">("overlay");
   const [opacity, setOpacity] = useState(1);
   const [toast, setToast] = useState<string | null>(null);
   const [imgNatural, setImgNatural] = useState<{ w: number; h: number }>({ w: 1, h: 1 });
   const [stageSize, setStageSize] = useState<{ w: number; h: number }>({ w: 1, h: 1 });
 
+  // Multi-turn follow-up AI chat state
+  const [chatHistory, setChatHistory] = useState<ChatMessage[]>([]);
+  const [chatInput, setChatInput] = useState("");
+  const [chatStreaming, setChatStreaming] = useState(false);
+
   const stageRef = useRef<HTMLDivElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
+  const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const activeIdRef = useRef(activeImageId);
+  const chatTaskIdRef = useRef<string | null>(null);
+  const savedOverlaySizeRef = useRef<PhysicalSize | null>(null);
+  activeIdRef.current = activeImageId;
 
   const flashToast = (msg: string) => {
     setToast(msg);
@@ -27,28 +47,91 @@ export function TranslatedWindow({ imageId }: { imageId: string }) {
   };
 
   useEffect(() => {
-    // Show hidden transparent window ONLY after React mounts and paints 2 frames -> ZERO flash!
-    requestAnimationFrame(() => {
+    const currentWin = getCurrentWindow();
+    const unlistenInit = currentWin.listen<string>("translated://init", (ev) => {
+      const nextId = ev.payload;
+      activeIdRef.current = nextId;
+      chatTaskIdRef.current = null;
+      savedOverlaySizeRef.current = null;
+      setActiveImageId(nextId);
+      setData(null);
+      setShowOriginal(false);
+      setViewMode("overlay");
+      setOpacity(1);
+      setToast(null);
+      setChatHistory([]);
+      setChatInput("");
+      setChatStreaming(false);
+      void ipc.getTranslatedResult(nextId).then((res) => {
+        if (res && activeIdRef.current === nextId) setData(res);
+      });
       requestAnimationFrame(() => {
-        const win = getCurrentWindow();
-        void win.show().then(() => win.setFocus());
+        requestAnimationFrame(() => {
+          const win = getCurrentWindow();
+          void win.show().then(() => win.setFocus());
+        });
       });
     });
 
-    void ipc.getTranslatedResult(imageId).then((res) => {
-      if (res) setData(res);
-    });
-
-    const unlisten = listen<TranslatedImageState>("translated://ready", (ev) => {
-      if (ev.payload.image_id === imageId) {
+    const unlistenReady = listen<TranslatedImageState>("translated://ready", (ev) => {
+      if (ev.payload.image_id === activeIdRef.current) {
         setData(ev.payload);
       }
     });
 
+    const unlistenChunk = listen<TranslateChunkEvent>("translate://chunk", (ev) => {
+      if (!chatTaskIdRef.current || ev.payload.task_id !== chatTaskIdRef.current) {
+        return;
+      }
+      if (ev.payload.error) {
+        setChatHistory((prev) => {
+          const next = [...prev];
+          if (next.length > 0 && next[next.length - 1].role === "assistant") {
+            next[next.length - 1] = {
+              role: "assistant",
+              content: `请求失败：${ev.payload.error}`,
+            };
+          }
+          return next;
+        });
+        setChatStreaming(false);
+        return;
+      }
+      if (ev.payload.chunk) {
+        setChatHistory((prev) => {
+          const next = [...prev];
+          if (next.length > 0 && next[next.length - 1].role === "assistant") {
+            next[next.length - 1] = {
+              role: "assistant",
+              content: next[next.length - 1].content + ev.payload.chunk,
+            };
+          }
+          return next;
+        });
+      }
+      if (ev.payload.done) {
+        setChatStreaming(false);
+      }
+    });
+
+    if (imageId) {
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          const win = getCurrentWindow();
+          void win.show().then(() => win.setFocus());
+        });
+      });
+      void ipc.getTranslatedResult(imageId).then((res) => {
+        if (res) setData(res);
+      });
+    }
+
     const onKeyDown = (e: KeyboardEvent) => {
+      const tag = document.activeElement?.tagName;
+      const inInput = tag === "INPUT" || tag === "TEXTAREA";
       if (e.key === "Escape") {
         void getCurrentWindow().close();
-      } else if (e.code === "Space") {
+      } else if (e.code === "Space" && !inInput) {
         e.preventDefault();
         setShowOriginal(true);
       }
@@ -64,7 +147,9 @@ export function TranslatedWindow({ imageId }: { imageId: string }) {
     return () => {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
-      void unlisten.then((fn) => fn());
+      void unlistenInit.then((fn) => fn());
+      void unlistenReady.then((fn) => fn());
+      void unlistenChunk.then((fn) => fn());
     };
   }, [imageId]);
 
@@ -81,7 +166,80 @@ export function TranslatedWindow({ imageId }: { imageId: string }) {
     const ro = new ResizeObserver(update);
     ro.observe(el);
     return () => ro.disconnect();
-  }, []);
+  }, [activeImageId]);
+
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [chatHistory]);
+
+  if (!activeImageId) {
+    return null;
+  }
+
+  const switchMode = async (next: "overlay" | "text" | "chat") => {
+    const win = getCurrentWindow();
+    if (next === "chat" && viewMode !== "chat") {
+      try {
+        const cur = await win.innerSize();
+        const scale = await win.scaleFactor();
+        if (!savedOverlaySizeRef.current) {
+          savedOverlaySizeRef.current = cur;
+        }
+        const curLogW = cur.width / scale;
+        const curLogH = cur.height / scale;
+        if (curLogW < 440 || curLogH < 400) {
+          await win.setSize(new LogicalSize(Math.max(curLogW, 440), Math.max(curLogH, 400)));
+        }
+      } catch {
+        // ignore resize error
+      }
+    } else if (next === "overlay" && viewMode === "chat" && savedOverlaySizeRef.current) {
+      try {
+        await win.setSize(savedOverlaySizeRef.current);
+      } catch {
+        // ignore
+      }
+    }
+    setViewMode(next);
+  };
+
+  const sendChat = async (promptText: string) => {
+    const question = promptText.trim();
+    if (!question || chatStreaming || !data) return;
+
+    const allSrc = data.translated_blocks.map((b) => b.src).join("\n") || data.ocr_text;
+    const allDst = data.translated_blocks.map((b) => b.dst).join("\n");
+
+    const systemMsg: ChatMessage = {
+      role: "system",
+      content: `You are OnlyTrans, a concise, helpful bilingual AI assistant. The user just captured and translated a screenshot.\n\n[Original OCR Text]\n${allSrc}\n\n[Translated Text]\n${allDst}\n\nAnswer the user's follow-up questions clearly and concisely in the user's language.`,
+    };
+
+    const userMsg: ChatMessage = { role: "user", content: question };
+    const nextHistory: ChatMessage[] = [
+      ...chatHistory,
+      userMsg,
+      { role: "assistant", content: "" },
+    ];
+    setChatHistory(nextHistory);
+    setChatInput("");
+    setChatStreaming(true);
+
+    try {
+      const apiMessages: ChatMessage[] = [systemMsg, ...chatHistory, userMsg];
+      const taskId = await ipc.aiChat(apiMessages);
+      chatTaskIdRef.current = taskId;
+    } catch (e) {
+      setChatHistory((prev) => {
+        const next = [...prev];
+        if (next.length > 0) {
+          next[next.length - 1] = { role: "assistant", content: `发送失败：${String(e)}` };
+        }
+        return next;
+      });
+      setChatStreaming(false);
+    }
+  };
 
   const handleWheel = (e: React.WheelEvent) => {
     if (e.shiftKey) {
@@ -140,9 +298,11 @@ export function TranslatedWindow({ imageId }: { imageId: string }) {
       onWheel={handleWheel}
       onMouseDown={(e) => {
         if (
-          (e.target as HTMLElement).closest("button") ||
+          e.button !== 0 ||
+          (e.target as HTMLElement).closest("button, input, textarea") ||
           (e.target as HTMLElement).closest(".seamless-text-line") ||
-          (e.target as HTMLElement).closest(".trans-text-card")
+          (e.target as HTMLElement).closest(".trans-text-card") ||
+          (e.target as HTMLElement).closest(".trans-chat-card")
         ) {
           return;
         }
@@ -154,11 +314,11 @@ export function TranslatedWindow({ imageId }: { imageId: string }) {
         <div className="trans-frameless-stage" ref={stageRef}>
           <img
             ref={imgRef}
-            src={captureFrameUrl(imageId)}
+            src={captureFrameUrl(activeImageId)}
             crossOrigin="anonymous"
             alt="Translated capture"
             draggable={false}
-            style={{ opacity: showOriginal ? 1 : 0 }}
+            style={{ opacity: showOriginal && viewMode === "overlay" ? 1 : 0 }}
             onLoad={(e) => {
               const img = e.currentTarget;
               setImgNatural({
@@ -184,7 +344,24 @@ export function TranslatedWindow({ imageId }: { imageId: string }) {
               const userFontSize = Math.max(12, Math.min(26, data.font_size || 15));
               const fitted = computeAutoFitFontSize(blk.dst, boxW, boxH, userFontSize, 36);
               const fontSize = Math.max(userFontSize, fitted);
-              const maxAvailW = Math.max(boxW + 100, window.innerWidth - leftPx - 12);
+
+              // Prevent overlapping a separate table column to the right on the same row
+              let rightLimit = window.innerWidth - 12;
+              for (const other of data.translated_blocks) {
+                if (other.id === blk.id) continue;
+                const overlapTop = Math.max(blk.bbox.y, other.bbox.y);
+                const overlapBot = Math.min(
+                  blk.bbox.y + blk.bbox.height,
+                  other.bbox.y + other.bbox.height
+                );
+                const minH = Math.min(blk.bbox.height, other.bbox.height) || 1;
+                if ((overlapBot - overlapTop) / minH >= 0.3 && other.bbox.x > blk.bbox.x + 8) {
+                  const otherLeftPx = (other.bbox.x / imgNatural.w) * stageSize.w;
+                  rightLimit = Math.min(rightLimit, otherLeftPx - 8);
+                }
+              }
+              const maxAvailW = Math.max(boxW, rightLimit - leftPx);
+
               const bgSolid = `rgba(${br},${bg},${bb},${Math.min(1, ba / 255 + 0.08)})`;
               const feather = `0 0 8px 3px rgba(${br},${bg},${bb},0.94)`;
 
@@ -216,7 +393,7 @@ export function TranslatedWindow({ imageId }: { imageId: string }) {
             })}
         </div>
 
-        {/* Loading, toast, note, and text card live in the full canvas so narrow crops never clip them */}
+        {/* Loading, toast, note, text card, and AI chat card live in full canvas */}
         {isLoading && (
           <div className="trans-loading-pill">
             <span className="mini-spinner" />
@@ -237,6 +414,61 @@ export function TranslatedWindow({ imageId }: { imageId: string }) {
             </div>
           </div>
         )}
+
+        {!isLoading && viewMode === "chat" && (
+          <div className="trans-chat-card">
+            <div className="chat-context-preview" title={allTranslatedText}>
+              <strong>当前译文：</strong>
+              <span>{allTranslatedText || data?.ocr_text}</span>
+            </div>
+
+            <div className="chat-messages">
+              {chatHistory.length === 0 ? (
+                <div className="chat-quick-wrap">
+                  <div className="chat-empty-hint">基于当前截图内容，向 AI 继续追问：</div>
+                  <div className="chat-quick-chips">
+                    {QUICK_PROMPTS.map((q) => (
+                      <button
+                        key={q}
+                        className="chip-btn"
+                        disabled={chatStreaming}
+                        onClick={() => void sendChat(q)}
+                      >
+                        {q}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : (
+                chatHistory.map((m, idx) => (
+                  <div key={idx} className={`chat-bubble ${m.role}`}>
+                    {m.content || (chatStreaming && idx === chatHistory.length - 1 ? "..." : "")}
+                  </div>
+                ))
+              )}
+              <div ref={chatEndRef} />
+            </div>
+
+            <form
+              className="chat-input-bar"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void sendChat(chatInput);
+              }}
+            >
+              <input
+                autoFocus
+                value={chatInput}
+                onChange={(e) => setChatInput(e.target.value)}
+                placeholder="继续向 AI 提问...（回车发送）"
+                disabled={chatStreaming}
+              />
+              <button type="submit" className="dock-btn active" disabled={chatStreaming || !chatInput.trim()}>
+                {chatStreaming ? "..." : "发送"}
+              </button>
+            </form>
+          </div>
+        )}
       </div>
 
       {/* Tiny floating frosted-glass capsule hovering on transparent space below the text */}
@@ -252,10 +484,18 @@ export function TranslatedWindow({ imageId }: { imageId: string }) {
         >
           <button
             className={viewMode === "text" ? "dock-btn active" : "dock-btn"}
-            onClick={() => setViewMode((m) => (m === "overlay" ? "text" : "overlay"))}
+            onClick={() => void switchMode(viewMode === "text" ? "overlay" : "text")}
             title="切换原位浮字 / 纯文本卡片"
           >
-            {viewMode === "overlay" ? "文本" : "浮字"}
+            {viewMode === "text" ? "浮字" : "文本"}
+          </button>
+          <button
+            className={viewMode === "chat" ? "dock-btn active" : "dock-btn"}
+            disabled={isLoading}
+            onClick={() => void switchMode(viewMode === "chat" ? "overlay" : "chat")}
+            title="基于当前截图与 AI 多轮续聊"
+          >
+            问 AI
           </button>
           <button
             className={showOriginal ? "dock-btn active" : "dock-btn"}

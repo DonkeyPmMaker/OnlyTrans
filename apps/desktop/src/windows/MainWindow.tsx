@@ -4,9 +4,55 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { AppSettings, ipc } from "../lib/ipc";
 import logoUrl from "../assets/logo.svg";
 
+function codeToShortcutKey(code: string): string | null {
+  if (!code) return null;
+  // Ignore standalone modifier keys
+  if (
+    code === "ControlLeft" ||
+    code === "ControlRight" ||
+    code === "AltLeft" ||
+    code === "AltRight" ||
+    code === "ShiftLeft" ||
+    code === "ShiftRight" ||
+    code === "MetaLeft" ||
+    code === "MetaRight"
+  ) {
+    return null;
+  }
+  if (/^Key([A-Z])$/.test(code)) return code.slice(3);
+  if (/^Digit([0-9])$/.test(code)) return code.slice(5);
+  if (/^Numpad([0-9])$/.test(code)) return code;
+  if (/^F([1-9]|1[0-2])$/.test(code)) return code;
+  const specialMap: Record<string, string> = {
+    Space: "Space",
+    Minus: "Minus",
+    Equal: "Equal",
+    BracketLeft: "BracketLeft",
+    BracketRight: "BracketRight",
+    Backslash: "Backslash",
+    Semicolon: "Semicolon",
+    Quote: "Quote",
+    Comma: "Comma",
+    Period: "Period",
+    Slash: "Slash",
+    Backquote: "Backquote",
+    Tab: "Tab",
+    ArrowUp: "ArrowUp",
+    ArrowDown: "ArrowDown",
+    ArrowLeft: "ArrowLeft",
+    ArrowRight: "ArrowRight",
+    Insert: "Insert",
+    Home: "Home",
+    End: "End",
+    PageUp: "PageUp",
+    PageDown: "PageDown",
+  };
+  return specialMap[code] ?? null;
+}
+
 function formatHotkeyFromEvent(e: React.KeyboardEvent): string | null {
-  const modOnly = ["Control", "Alt", "Shift", "Meta"];
-  if (modOnly.includes(e.key)) return null;
+  const key = codeToShortcutKey(e.code);
+  if (!key) return null;
 
   const parts: string[] = [];
   if (e.ctrlKey) parts.push("Ctrl");
@@ -14,12 +60,6 @@ function formatHotkeyFromEvent(e: React.KeyboardEvent): string | null {
   if (e.shiftKey) parts.push("Shift");
   if (e.metaKey) parts.push("Super");
 
-  let key = e.key;
-  if (key.length === 1) {
-    key = key.toUpperCase();
-  } else if (key === " ") {
-    key = "Space";
-  }
   // Require at least one modifier unless it's a Function key (F1-F12)
   const isFKey = /^F([1-9]|1[0-2])$/.test(key);
   if (parts.length === 0 && !isFKey) return null;
@@ -43,6 +83,7 @@ interface SelectionEventPayload {
 }
 
 const TARGET_LANGS = [
+  { code: "auto", label: "智能互译（中 ↔ 英）" },
   { code: "zh-CN", label: "简体中文" },
   { code: "en", label: "English" },
   { code: "ja", label: "日本語" },
@@ -59,6 +100,21 @@ const PROVIDER_PRESETS = [
   { name: "智谱 GLM", baseUrl: "https://open.bigmodel.cn/api/paas/v4", model: "glm-4-flash" },
   { name: "本地 Ollama", baseUrl: "http://localhost:11434/v1", model: "qwen2.5:7b" },
 ];
+
+function isLocalEndpointUrl(url?: string): boolean {
+  if (!url) return false;
+  const lower = url.toLowerCase();
+  return lower.includes("localhost") || lower.includes("127.0.0.1") || lower.includes("::1");
+}
+
+function IconClose() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <line x1="18" y1="6" x2="6" y2="18" />
+      <line x1="6" y1="6" x2="18" y2="18" />
+    </svg>
+  );
+}
 
 function IconSparkle() {
   return (
@@ -82,6 +138,9 @@ export function MainWindow() {
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [hasKey, setHasKey] = useState(false);
+  const [keyChecked, setKeyChecked] = useState(false);
+  const [skipAiGuide, setSkipAiGuide] = useState(false);
+  const [savingAi, setSavingAi] = useState(false);
   const [testingConn, setTestingConn] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -89,14 +148,35 @@ export function MainWindow() {
   const [translatedText, setTranslatedText] = useState("");
   const [translating, setTranslating] = useState(false);
   const [recordingField, setRecordingField] = useState<keyof AppSettings | null>(null);
+  const recordingFieldRef = useRef<keyof AppSettings | null>(null);
   const activeTaskIdRef = useRef<string | null>(null);
 
+  const startRecordingHotkey = (field: keyof AppSettings) => {
+    if (recordingFieldRef.current !== field) {
+      recordingFieldRef.current = field;
+      setRecordingField(field);
+      void ipc.pauseHotkeys();
+    }
+  };
+
+  const stopRecordingHotkey = (resume = true) => {
+    if (recordingFieldRef.current !== null) {
+      recordingFieldRef.current = null;
+      setRecordingField(null);
+      if (resume) {
+        void ipc.resumeHotkeys();
+      }
+    }
+  };
+
   useEffect(() => {
-    void ipc.getSettings().then((cfg) => {
+    void Promise.all([ipc.getSettings(), ipc.hasApiKey("openai_compat")]).then(([cfg, savedKey]) => {
       setSettings(cfg);
-      setView(cfg.onboarding_done ? "text" : "onboarding");
+      setHasKey(savedKey);
+      setKeyChecked(true);
+      const needsAi = !savedKey && !isLocalEndpointUrl(cfg.openai_base_url);
+      setView(cfg.onboarding_done && !needsAi ? "text" : "onboarding");
     });
-    void ipc.hasApiKey("openai_compat").then(setHasKey);
 
     const unlistenNav = listen<string>("main://navigate", (ev) => {
       if (ev.payload === "onboarding" || ev.payload === "text" || ev.payload === "settings") {
@@ -138,7 +218,7 @@ export function MainWindow() {
     });
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
+      if (e.key === "Escape" && !recordingFieldRef.current) {
         void getCurrentWindow().hide();
       }
     };
@@ -146,13 +226,17 @@ export function MainWindow() {
 
     return () => {
       window.removeEventListener("keydown", onKeyDown);
+      if (recordingFieldRef.current !== null) {
+        recordingFieldRef.current = null;
+        void ipc.resumeHotkeys();
+      }
       void unlistenNav.then((f) => f());
       void unlistenChunk.then((f) => f());
       void unlistenSelection.then((f) => f());
     };
   }, []);
 
-  const triggerCapture = async (mode: "area" | "image_translate" | "ocr") => {
+  const triggerCapture = async (mode: "area" | "pin" | "image_translate" | "ocr") => {
     try {
       await ipc.captureStart(mode);
     } catch (e) {
@@ -221,8 +305,135 @@ export function MainWindow() {
     }
   };
 
+  const handleQuickAiSave = async () => {
+    if (!settings) return;
+    const isLocal = isLocalEndpointUrl(settings.openai_base_url);
+    if (!isLocal && !apiKeyInput.trim() && !hasKey) {
+      setNotice("请先填入 API Key（本地 Ollama 无需填写）");
+      return;
+    }
+    setSavingAi(true);
+    setNotice(null);
+    try {
+      await ipc.saveSettings({ ...settings, engine_mode: "openai" });
+      if (apiKeyInput.trim()) {
+        await ipc.setApiKey("openai_compat", apiKeyInput.trim());
+        setApiKeyInput("");
+        setHasKey(true);
+      }
+      setSkipAiGuide(false);
+      setNotice("AI 模型已配置完成，现在可以直接试用快捷键啦");
+    } catch (e) {
+      setNotice(`保存失败：${String(e)}`);
+    } finally {
+      setSavingAi(false);
+    }
+  };
+
   // ==================== Transparent Floating Desktop Widget (Onboarding) ====================
   if (view === "onboarding") {
+    const needsAiSetup =
+      keyChecked && !hasKey && !isLocalEndpointUrl(settings?.openai_base_url) && !skipAiGuide;
+
+    if (needsAiSetup && settings) {
+      return (
+        <div className="widget-onboarding-shell">
+          <div
+            className="widget-onboarding"
+            data-tauri-drag-region
+            onMouseDown={(e) => {
+              if (e.button !== 0 || (e.target as HTMLElement).closest("button, input")) return;
+              void getCurrentWindow().startDragging();
+            }}
+          >
+            <div className="widget-hero" data-tauri-drag-region>
+              <span className="onboard-step-badge" data-tauri-drag-region>第 1 步 · 配置 AI 翻译引擎</span>
+              <img src={logoUrl} alt="OnlyTrans" className="widget-logo" draggable={false} data-tauri-drag-region />
+              <div className="widget-title widget-title-sm" data-tauri-drag-region>先连接你的 AI 模型</div>
+              <div className="widget-subtitle" data-tauri-drag-region>
+                选择服务商并填入 API Key，即可开始原图翻译与 AI 追问
+              </div>
+            </div>
+
+            {notice && (
+              <div className="notice-banner onboard-notice">
+                <span>{notice}</span>
+                <button className="notice-close" onClick={() => setNotice(null)}>
+                  <IconClose />
+                </button>
+              </div>
+            )}
+
+            <div className="onboard-ai-form">
+              <div className="preset-row onboard-presets">
+                {PROVIDER_PRESETS.map((p) => (
+                  <button
+                    key={p.name}
+                    type="button"
+                    className={`chip-btn ${settings.openai_base_url === p.baseUrl ? "active" : ""}`}
+                    onClick={() =>
+                      setSettings({
+                        ...settings,
+                        engine_mode: "openai",
+                        openai_base_url: p.baseUrl,
+                        openai_model: p.model,
+                      })
+                    }
+                  >
+                    {p.name}
+                  </button>
+                ))}
+              </div>
+
+              <label className="field">
+                <span>API Key（仅保存在本机凭据库 · 本地 Ollama 可留空）</span>
+                <input
+                  type="password"
+                  value={apiKeyInput}
+                  onChange={(e) => setApiKeyInput(e.target.value)}
+                  placeholder="sk-..."
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") void handleQuickAiSave();
+                  }}
+                />
+              </label>
+
+              <div className="onboard-model-meta">
+                <span>模型：{settings.openai_model}</span>
+                <button type="button" className="onboard-link-btn" onClick={() => setView("settings")}>
+                  高级设置
+                </button>
+              </div>
+            </div>
+
+            <div className="widget-actions">
+              <button
+                className="float-btn primary"
+                disabled={savingAi}
+                onClick={() => void handleQuickAiSave()}
+              >
+                {savingAi ? "保存中..." : "保存并继续"}
+              </button>
+              <button
+                className="float-btn"
+                disabled={testingConn}
+                onClick={() => void handleTestConnection()}
+              >
+                {testingConn ? "测试中..." : "测试连接"}
+              </button>
+              <button className="onboard-skip-btn" onClick={() => setSkipAiGuide(true)}>
+                稍后再配
+              </button>
+            </div>
+
+            <div className="widget-drag-hint" data-tauri-drag-region>
+              按住空白处拖动 · 随时可右键托盘图标打开设置
+            </div>
+          </div>
+        </div>
+      );
+    }
+
     return (
       <div className="widget-onboarding-shell">
         <div
@@ -271,8 +482,17 @@ export function MainWindow() {
               onClick={() => void triggerCapture("area")}
             >
               <kbd>{settings?.hotkey_capture ?? "Alt+1"}</kbd>
-              <span>截图标注 / 贴图</span>
-              <em>试一下</em>
+              <span>截图标注</span>
+              <em>含标注/贴图</em>
+            </button>
+
+            <button
+              className="widget-pill"
+              onClick={() => void triggerCapture("pin")}
+            >
+              <kbd>{settings?.hotkey_pin ?? "Alt+2"}</kbd>
+              <span>屏幕贴图</span>
+              <em>松手即贴</em>
             </button>
 
             <button
@@ -308,7 +528,8 @@ export function MainWindow() {
 
   // ==================== Frameless Glass Window (Settings & Text Translator) ====================
   return (
-    <div className="glass-window">
+    <div className="glass-window-shell">
+      <div className="glass-window">
       <header
         className="glass-top"
         data-tauri-drag-region
@@ -349,7 +570,7 @@ export function MainWindow() {
             onClick={() => void getCurrentWindow().hide()}
             title="隐藏到托盘 (Esc)"
           >
-            ✕
+            <IconClose />
           </button>
         </div>
       </header>
@@ -358,7 +579,7 @@ export function MainWindow() {
         <div className="notice-banner">
           <span>{notice}</span>
           <button className="notice-close" onClick={() => setNotice(null)}>
-            ✕
+            <IconClose />
           </button>
         </div>
       )}
@@ -529,13 +750,14 @@ export function MainWindow() {
           </section>
 
           <section className="panel-card">
-            <div className="panel-title">全局快捷键（点击输入框直接按组合键录制）</div>
+            <div className="panel-title">全局快捷键（点击输入框直接按组合键录制，自动保存生效 · Backspace 清空）</div>
             <div className="hotkey-grid">
               {(
                 [
                   ["hotkey_image_translate", "截图原图翻译"],
                   ["hotkey_selection_translate", "划词悬浮翻译"],
-                  ["hotkey_capture", "截图标注 / 贴图"],
+                  ["hotkey_capture", "截图标注"],
+                  ["hotkey_pin", "屏幕贴图"],
                   ["hotkey_silent_ocr", "静默提取文字"],
                 ] as const
               ).map(([field, label]) => {
@@ -546,20 +768,45 @@ export function MainWindow() {
                     <input
                       readOnly
                       className={isRec ? "hotkey-input recording" : "hotkey-input"}
-                      value={isRec ? "请按下组合键..." : String(settings[field])}
-                      onFocus={() => setRecordingField(field)}
-                      onBlur={() => setRecordingField(null)}
+                      value={isRec ? "请按下组合键 (Esc 取消)..." : String(settings[field] || "未设置")}
+                      onFocus={() => startRecordingHotkey(field)}
+                      onClick={() => startRecordingHotkey(field)}
+                      onBlur={() => stopRecordingHotkey(true)}
                       onKeyDown={(e) => {
                         e.preventDefault();
                         e.stopPropagation();
                         if (e.key === "Escape") {
-                          setRecordingField(null);
+                          stopRecordingHotkey(true);
+                          e.currentTarget.blur();
+                          return;
+                        }
+                        if (e.key === "Backspace" || e.key === "Delete") {
+                          const next = { ...settings, [field]: "" };
+                          setSettings(next);
+                          stopRecordingHotkey(false);
+                          e.currentTarget.blur();
+                          void ipc
+                            .saveSettings(next)
+                            .then(() => setNotice(`已清空「${label}」快捷键`))
+                            .catch((err) => setNotice(`保存失败：${String(err)}`));
                           return;
                         }
                         const combo = formatHotkeyFromEvent(e);
                         if (combo) {
-                          setSettings({ ...settings, [field]: combo });
-                          setRecordingField(null);
+                          const next = { ...settings, [field]: combo };
+                          setSettings(next);
+                          stopRecordingHotkey(false);
+                          e.currentTarget.blur();
+                          void ipc
+                            .saveSettings(next)
+                            .then((warnings) => {
+                              if (warnings.length > 0) {
+                                setNotice(`快捷键冲突：${warnings.join("；")}`);
+                              } else {
+                                setNotice(`已更新「${label}」为 ${combo} 并立即生效`);
+                              }
+                            })
+                            .catch((err) => setNotice(`保存失败：${String(err)}`));
                         }
                       }}
                     />
@@ -575,6 +822,7 @@ export function MainWindow() {
           </section>
         </div>
       )}
+      </div>
     </div>
   );
 }

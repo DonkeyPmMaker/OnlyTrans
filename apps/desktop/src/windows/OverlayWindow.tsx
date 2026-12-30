@@ -53,6 +53,7 @@ export function OverlayWindow() {
   const imgRef = useRef<HTMLImageElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const loupeCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const textInputRef = useRef<HTMLInputElement | null>(null);
   const activeFrameIdRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -80,7 +81,8 @@ export function OverlayWindow() {
       });
     }
 
-    const unlistenReady = listen<CaptureSessionPayload>("capture://ready", (ev) => {
+    const currentWin = getCurrentWindow();
+    const unlistenReady = currentWin.listen<CaptureSessionPayload>("capture://ready", (ev) => {
       applySession(ev.payload);
     });
 
@@ -146,12 +148,7 @@ export function OverlayWindow() {
   })();
 
   const cancelCapture = () => {
-    activeFrameIdRef.current = null;
-    setImageReady(false);
-    setSession(null);
-    setWindows([]);
     setRect(null);
-    setCursor(null);
     setInteraction(null);
     setTool("none");
     setShapes([]);
@@ -185,6 +182,8 @@ export function OverlayWindow() {
             ? "image_translate"
             : session?.mode === "ocr"
             ? "ocr"
+            : session?.mode === "pin"
+            ? "pin"
             : "copy";
         void commit(defaultAction, rect);
       } else if (rect && !interaction) {
@@ -294,6 +293,7 @@ export function OverlayWindow() {
   }, [shapes, draftShape, rect, session]);
 
   // Decode image + wait 2 animation frames BEFORE showing window -> ZERO black flash!
+  // Only focus the monitor currently holding the cursor -> ZERO dual-monitor focus-fight jolt!
   const handleImageLoaded = async () => {
     const img = imgRef.current;
     if (img && typeof img.decode === "function") {
@@ -303,11 +303,16 @@ export function OverlayWindow() {
         // fallback if decode rejects
       }
     }
+    const shouldFocus = session?.is_cursor_monitor !== false;
     setImageReady(true);
     requestAnimationFrame(() => {
       requestAnimationFrame(() => {
         const win = getCurrentWindow();
-        void win.show().then(() => win.setFocus());
+        if (shouldFocus) {
+          void win.show().then(() => win.setFocus());
+        } else {
+          void win.show();
+        }
       });
     });
   };
@@ -346,7 +351,7 @@ export function OverlayWindow() {
 
   const handleRootMouseDown = (e: React.MouseEvent) => {
     if (e.button !== 0) return;
-    if (busy || (e.target as HTMLElement).closest(".overlay-toolbar")) return;
+    if (busy || (e.target as HTMLElement).closest(".overlay-toolbar, .overlay-text-input")) return;
     if (textDraft) {
       commitTextDraft();
       return;
@@ -366,7 +371,12 @@ export function OverlayWindow() {
       const lx = e.clientX - rect.x;
       const ly = e.clientY - rect.y;
       if (tool === "text") {
+        // Prevent browser mousedown default from stealing focus away from the newly mounted input
+        e.preventDefault();
         setTextDraft({ x: lx, y: ly, value: "" });
+        requestAnimationFrame(() => {
+          textInputRef.current?.focus();
+        });
         return;
       }
       const id = `sh-${Date.now()}`;
@@ -483,13 +493,13 @@ export function OverlayWindow() {
           return;
         }
 
-        // Direct-mode hotkeys (Alt+I image_translate, Alt+C silent OCR) commit immediately on release
+        // Direct-mode hotkeys (Alt+I image_translate, Alt+2 pin, Alt+C silent OCR) commit immediately on release
         if (
           session &&
           finalRect &&
           finalRect.w > 12 &&
           finalRect.h > 12 &&
-          (session.mode === "image_translate" || session.mode === "ocr")
+          (session.mode === "image_translate" || session.mode === "ocr" || session.mode === "pin")
         ) {
           void commit(session.mode, finalRect);
         }
@@ -523,9 +533,6 @@ export function OverlayWindow() {
         action,
         annotatedPng
       );
-      activeFrameIdRef.current = null;
-      setImageReady(false);
-      setSession(null);
       setRect(null);
     } catch (err) {
       console.error("[onlytrans] captureCommit failed:", err);
@@ -563,6 +570,11 @@ export function OverlayWindow() {
   return (
     <div
       className="overlay-root"
+      onMouseEnter={() => {
+        if (imageReady) {
+          void getCurrentWindow().setFocus();
+        }
+      }}
       onMouseDown={handleRootMouseDown}
       onMouseMove={handleRootMouseMove}
       onMouseUp={handleRootMouseUp}
@@ -596,6 +608,8 @@ export function OverlayWindow() {
           <div className="overlay-hint-pill">
             {session.mode === "image_translate"
               ? "拖动框选或单击窗口即可翻译 · 右键 / Esc 取消"
+              : session.mode === "pin"
+              ? "拖动框选或单击窗口即可贴图（松手即贴） · 右键 / Esc 取消"
               : session.mode === "ocr"
               ? "拖动框选或单击窗口提取文字 · 右键 / Esc 取消"
               : "拖动框选或单击窗口吸附 · C 复制色值 · 右键 / Esc 取消"}
@@ -678,6 +692,7 @@ export function OverlayWindow() {
 
           {textDraft && (
             <input
+              ref={textInputRef}
               autoFocus
               className="overlay-text-input"
               style={{
@@ -686,8 +701,10 @@ export function OverlayWindow() {
                 color,
               }}
               value={textDraft.value}
+              onMouseDown={(e) => e.stopPropagation()}
               onChange={(e) => setTextDraft({ ...textDraft, value: e.target.value })}
               onKeyDown={(e) => {
+                e.stopPropagation();
                 if (e.key === "Enter") {
                   e.preventDefault();
                   commitTextDraft();

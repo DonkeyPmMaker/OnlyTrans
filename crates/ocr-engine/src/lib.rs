@@ -44,6 +44,96 @@ pub struct WorkerResponse {
     pub blocks: Vec<OcrBlock>,
 }
 
+/// Merge horizontal fragments that belong to the SAME visual line (e.g. inline code badges,
+/// bold spans, or highlighted tokens split by Windows OCR) into a single coherent line block.
+/// Preserves separate table columns when horizontal gap is wide (> 3.0 * line_height).
+pub fn merge_same_line_blocks(mut blocks: Vec<OcrBlock>) -> Vec<OcrBlock> {
+    if blocks.len() <= 1 {
+        return blocks;
+    }
+
+    // Group roughly by vertical center, then sort left-to-right
+    blocks.sort_by(|a, b| {
+        let ay = a.bbox.y + a.bbox.height * 0.5;
+        let by = b.bbox.y + b.bbox.height * 0.5;
+        ay.partial_cmp(&by)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                a.bbox
+                    .x
+                    .partial_cmp(&b.bbox.x)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+
+    let mut rows: Vec<Vec<OcrBlock>> = Vec::new();
+    for blk in blocks {
+        let mut placed = false;
+        for row in &mut rows {
+            if let Some(rep) = row.first() {
+                let top = rep.bbox.y.max(blk.bbox.y);
+                let bottom = (rep.bbox.y + rep.bbox.height).min(blk.bbox.y + blk.bbox.height);
+                let overlap = (bottom - top).max(0.0);
+                let min_h = rep.bbox.height.min(blk.bbox.height).max(1.0);
+                if overlap / min_h >= 0.45 {
+                    row.push(blk.clone());
+                    placed = true;
+                    break;
+                }
+            }
+        }
+        if !placed {
+            rows.push(vec![blk]);
+        }
+    }
+
+    let mut merged = Vec::new();
+    for mut row in rows {
+        row.sort_by(|a, b| {
+            a.bbox
+                .x
+                .partial_cmp(&b.bbox.x)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let mut row_merged: Vec<OcrBlock> = Vec::new();
+        for blk in row {
+            if let Some(prev) = row_merged.last_mut() {
+                let line_h = prev.bbox.height.max(blk.bbox.height).max(12.0);
+                let gap = blk.bbox.x - (prev.bbox.x + prev.bbox.width);
+                if gap >= -line_h * 0.6 && gap <= line_h * 3.0 {
+                    let joiner = if ends_with_cjk(&prev.text) && starts_with_cjk(&blk.text) {
+                        ""
+                    } else {
+                        " "
+                    };
+                    prev.text = format!(
+                        "{}{}{}",
+                        prev.text.trim_end(),
+                        joiner,
+                        blk.text.trim_start()
+                    );
+                    let x0 = prev.bbox.x.min(blk.bbox.x);
+                    let y0 = prev.bbox.y.min(blk.bbox.y);
+                    let x1 = (prev.bbox.x + prev.bbox.width).max(blk.bbox.x + blk.bbox.width);
+                    let y1 = (prev.bbox.y + prev.bbox.height).max(blk.bbox.y + blk.bbox.height);
+                    prev.bbox = BBox {
+                        x: x0,
+                        y: y0,
+                        width: x1 - x0,
+                        height: y1 - y0,
+                    };
+                    prev.confidence = (prev.confidence + blk.confidence) / 2.0;
+                    continue;
+                }
+            }
+            row_merged.push(blk);
+        }
+        merged.extend(row_merged);
+    }
+
+    merged
+}
+
 /// Merge adjacent OCR lines into coherent paragraph blocks for both
 /// smart line-break removal and Original Image Translation.
 pub fn merge_text_blocks(mut lines: Vec<OcrBlock>) -> Vec<OcrBlock> {
@@ -227,5 +317,33 @@ mod tests {
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].text, "Hello world");
         assert_eq!(merged[0].bbox.height, 44.0);
+    }
+
+    #[test]
+    fn merges_same_line_inline_fragments_but_keeps_far_columns() {
+        let blocks = vec![
+            OcrBlock {
+                id: "1".into(),
+                text: "因为刚开启了".into(),
+                bbox: BBox { x: 10.0, y: 20.0, width: 120.0, height: 20.0 },
+                confidence: 0.95,
+            },
+            OcrBlock {
+                id: "2".into(),
+                text: "opt-level = 3".into(),
+                bbox: BBox { x: 142.0, y: 20.0, width: 95.0, height: 20.0 },
+                confidence: 0.95,
+            },
+            OcrBlock {
+                id: "3".into(),
+                text: "右侧独立表格列".into(),
+                bbox: BBox { x: 380.0, y: 20.0, width: 110.0, height: 20.0 },
+                confidence: 0.95,
+            },
+        ];
+        let out = merge_same_line_blocks(blocks);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].text, "因为刚开启了 opt-level = 3");
+        assert_eq!(out[1].text, "右侧独立表格列");
     }
 }
