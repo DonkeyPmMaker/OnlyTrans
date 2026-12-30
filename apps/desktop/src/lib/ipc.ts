@@ -74,6 +74,7 @@ export interface AppSettings {
   openai_base_url: string;
   openai_model: string;
   hotkey_capture: string;
+  hotkey_pin: string;
   hotkey_image_translate: string;
   hotkey_selection_translate: string;
   hotkey_silent_ocr: string;
@@ -92,7 +93,7 @@ export function captureFrameUrl(frameId: string): string {
 }
 
 export const ipc = {
-  captureStart: (mode?: "area" | "image_translate" | "ocr") =>
+  captureStart: (mode?: "area" | "pin" | "image_translate" | "ocr") =>
     invoke<CaptureSessionPayload>("capture_start", { mode }),
   captureCancel: () => invoke<void>("capture_cancel"),
   getCaptureSession: (frameId: string) =>

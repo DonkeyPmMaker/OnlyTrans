@@ -43,6 +43,7 @@ interface SelectionEventPayload {
 }
 
 const TARGET_LANGS = [
+  { code: "auto", label: "智能互译（中 ↔ 英）" },
   { code: "zh-CN", label: "简体中文" },
   { code: "en", label: "English" },
   { code: "ja", label: "日本語" },
@@ -152,7 +153,7 @@ export function MainWindow() {
     };
   }, []);
 
-  const triggerCapture = async (mode: "area" | "image_translate" | "ocr") => {
+  const triggerCapture = async (mode: "area" | "pin" | "image_translate" | "ocr") => {
     try {
       await ipc.captureStart(mode);
     } catch (e) {
@@ -271,8 +272,17 @@ export function MainWindow() {
               onClick={() => void triggerCapture("area")}
             >
               <kbd>{settings?.hotkey_capture ?? "Alt+1"}</kbd>
-              <span>截图标注 / 贴图</span>
-              <em>试一下</em>
+              <span>截图标注</span>
+              <em>含标注/贴图</em>
+            </button>
+
+            <button
+              className="widget-pill"
+              onClick={() => void triggerCapture("pin")}
+            >
+              <kbd>{settings?.hotkey_pin ?? "Alt+2"}</kbd>
+              <span>屏幕贴图</span>
+              <em>松手即贴</em>
             </button>
 
             <button
@@ -535,7 +545,8 @@ export function MainWindow() {
                 [
                   ["hotkey_image_translate", "截图原图翻译"],
                   ["hotkey_selection_translate", "划词悬浮翻译"],
-                  ["hotkey_capture", "截图标注 / 贴图"],
+                  ["hotkey_capture", "截图标注"],
+                  ["hotkey_pin", "屏幕贴图"],
                   ["hotkey_silent_ocr", "静默提取文字"],
                 ] as const
               ).map(([field, label]) => {

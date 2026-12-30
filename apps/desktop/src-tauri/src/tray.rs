@@ -18,12 +18,14 @@ pub(crate) fn open_main_view(app: &AppHandle, view: &str) {
 pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let i_img_trans =
         MenuItem::with_id(app, "capture_image_translate", "截图原图翻译 (Alt+I)", true, None::<&str>)?;
-    let i_capture =
-        MenuItem::with_id(app, "capture_area", "截图标注 / 贴图 (Alt+1)", true, None::<&str>)?;
-    let i_ocr =
-        MenuItem::with_id(app, "capture_ocr", "截图提取文字 OCR (Alt+C)", true, None::<&str>)?;
     let i_sel =
-        MenuItem::with_id(app, "selection_translate", "划词翻译 (Alt+D)", true, None::<&str>)?;
+        MenuItem::with_id(app, "selection_translate", "划词悬浮翻译 (Alt+D)", true, None::<&str>)?;
+    let i_capture =
+        MenuItem::with_id(app, "capture_area", "截图标注 (Alt+1)", true, None::<&str>)?;
+    let i_pin =
+        MenuItem::with_id(app, "capture_pin", "屏幕贴图 (Alt+2)", true, None::<&str>)?;
+    let i_ocr =
+        MenuItem::with_id(app, "capture_ocr", "截图提取文字 (Alt+C)", true, None::<&str>)?;
     let sep1 = PredefinedMenuItem::separator(app)?;
     let i_text = MenuItem::with_id(app, "open_text", "文字翻译", true, None::<&str>)?;
     let i_settings = MenuItem::with_id(app, "open_settings", "设置（引擎与快捷键）", true, None::<&str>)?;
@@ -35,9 +37,10 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         app,
         &[
             &i_img_trans,
-            &i_capture,
-            &i_ocr,
             &i_sel,
+            &i_capture,
+            &i_pin,
+            &i_ocr,
             &sep1,
             &i_text,
             &i_settings,
@@ -57,6 +60,9 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             }
             "capture_area" => {
                 let _ = trigger_capture_with_mode(app, "area");
+            }
+            "capture_pin" => {
+                let _ = trigger_capture_with_mode(app, "pin");
             }
             "capture_ocr" => {
                 let _ = trigger_capture_with_mode(app, "ocr");

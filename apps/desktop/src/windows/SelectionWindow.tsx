@@ -16,6 +16,7 @@ interface TranslateChunkEvent {
 }
 
 const TARGET_LANGS = [
+  { code: "auto", label: "智能互译（中 ↔ 英）" },
   { code: "zh-CN", label: "简体中文" },
   { code: "en", label: "English" },
   { code: "ja", label: "日本語" },
@@ -27,7 +28,7 @@ const TARGET_LANGS = [
 
 export function SelectionWindow() {
   const [sourceText, setSourceText] = useState("");
-  const [targetLang, setTargetLang] = useState("zh-CN");
+  const [targetLang, setTargetLang] = useState("auto");
   const [translated, setTranslated] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -55,9 +56,10 @@ export function SelectionWindow() {
 
   useEffect(() => {
     const unlistenOpen = listen<SelectionOpenEvent>("selection://open", (ev) => {
+      const lang = ev.payload.target_lang || "auto";
       setSourceText(ev.payload.text);
-      setTargetLang(ev.payload.target_lang || "zh-CN");
-      void runTranslate(ev.payload.text, ev.payload.target_lang || "zh-CN");
+      setTargetLang(lang);
+      void runTranslate(ev.payload.text, lang);
     });
 
     const unlistenChunk = listen<TranslateChunkEvent>("translate://chunk", (ev) => {

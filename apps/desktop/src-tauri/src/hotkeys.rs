@@ -11,8 +11,9 @@ pub fn register_hotkeys(app: &AppHandle, settings: &AppSettings) -> Vec<String> 
     let manager = app.global_shortcut();
     let _ = manager.unregister_all();
 
-    let bindings: [(&str, &str); 4] = [
+    let bindings: [(&str, &str); 5] = [
         (&settings.hotkey_capture, "area"),
+        (&settings.hotkey_pin, "pin"),
         (&settings.hotkey_image_translate, "image_translate"),
         (&settings.hotkey_silent_ocr, "ocr"),
         (&settings.hotkey_selection_translate, "selection_translate"),

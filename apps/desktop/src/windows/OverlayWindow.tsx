@@ -185,6 +185,8 @@ export function OverlayWindow() {
             ? "image_translate"
             : session?.mode === "ocr"
             ? "ocr"
+            : session?.mode === "pin"
+            ? "pin"
             : "copy";
         void commit(defaultAction, rect);
       } else if (rect && !interaction) {
@@ -483,13 +485,13 @@ export function OverlayWindow() {
           return;
         }
 
-        // Direct-mode hotkeys (Alt+I image_translate, Alt+C silent OCR) commit immediately on release
+        // Direct-mode hotkeys (Alt+I image_translate, Alt+2 pin, Alt+C silent OCR) commit immediately on release
         if (
           session &&
           finalRect &&
           finalRect.w > 12 &&
           finalRect.h > 12 &&
-          (session.mode === "image_translate" || session.mode === "ocr")
+          (session.mode === "image_translate" || session.mode === "ocr" || session.mode === "pin")
         ) {
           void commit(session.mode, finalRect);
         }
@@ -596,6 +598,8 @@ export function OverlayWindow() {
           <div className="overlay-hint-pill">
             {session.mode === "image_translate"
               ? "拖动框选或单击窗口即可翻译 · 右键 / Esc 取消"
+              : session.mode === "pin"
+              ? "拖动框选或单击窗口即可贴图（松手即贴） · 右键 / Esc 取消"
               : session.mode === "ocr"
               ? "拖动框选或单击窗口提取文字 · 右键 / Esc 取消"
               : "拖动框选或单击窗口吸附 · C 复制色值 · 右键 / Esc 取消"}
