@@ -58,3 +58,13 @@ if (!isWin) {
 }
 
 console.log(`[stage-ocr-worker] staged -> ${destBin}`);
+
+const srcDir = path.dirname(srcBin);
+for (const entry of fs.readdirSync(srcDir)) {
+  if (/^onnxruntime.*\.dll$/i.test(entry)) {
+    const srcDll = path.join(srcDir, entry);
+    const destDll = path.join(destDir, entry);
+    fs.copyFileSync(srcDll, destDll);
+    console.log(`[stage-ocr-worker] staged dll -> ${destDll}`);
+  }
+}

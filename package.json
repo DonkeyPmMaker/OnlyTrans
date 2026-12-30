@@ -3,6 +3,8 @@
   "private": true,
   "version": "0.1.0",
   "scripts": {
+    "download:ocr": "node scripts/download-ocr-models.mjs",
+    "download:ocr:bundle": "node scripts/download-ocr-models.mjs --dir apps/desktop/src-tauri/resources/ocr-models",
     "stage:ocr": "node scripts/stage-ocr-worker.mjs",
     "stage:ocr:release": "node scripts/stage-ocr-worker.mjs --release",
     "dev": "node scripts/stage-ocr-worker.mjs && pnpm --filter @onlytrans/desktop tauri dev",

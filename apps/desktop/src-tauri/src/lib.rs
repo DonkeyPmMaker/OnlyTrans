@@ -14,6 +14,7 @@ use platform_selection::{get_selected_text, write_clipboard_rgba, write_clipboar
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use storage::{
     get_secret, load_settings, persist_settings, save_exported_png, set_secret, AppSettings,
@@ -410,10 +411,27 @@ fn hide_all_overlays(app: &AppHandle, schedule_clear: bool) -> bool {
     hid_any
 }
 
+static CAPTURE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+struct CaptureGuard;
+impl Drop for CaptureGuard {
+    fn drop(&mut self) {
+        CAPTURE_IN_PROGRESS.store(false, Ordering::Release);
+    }
+}
+
 pub(crate) fn trigger_capture_with_mode(
     app: &AppHandle,
     mode: &str,
 ) -> Result<CaptureSessionPayload, String> {
+    if CAPTURE_IN_PROGRESS
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err("截图正在进行中，请稍候".to_string());
+    }
+    let _capture_guard = CaptureGuard;
+
     let state = app.state::<Arc<AppState>>();
     // Guard against re-entrant capture: hide any visible overlays or toast before grabbing screens,
     // without scheduling a delayed clear that could race with the new capture://ready!
@@ -678,8 +696,14 @@ pub(crate) fn trigger_selection_translate(app: &AppHandle) {
 }
 
 #[tauri::command]
-fn capture_start(app: AppHandle, mode: Option<String>) -> Result<CaptureSessionPayload, String> {
-    trigger_capture_with_mode(&app, mode.as_deref().unwrap_or("area"))
+async fn capture_start(
+    app: AppHandle,
+    mode: Option<String>,
+) -> Result<CaptureSessionPayload, String> {
+    let mode_str = mode.unwrap_or_else(|| "area".to_string());
+    tauri::async_runtime::spawn_blocking(move || trigger_capture_with_mode(&app, &mode_str))
+        .await
+        .map_err(|e| format!("capture task join failed: {e}"))?
 }
 
 #[tauri::command]
@@ -1525,44 +1549,49 @@ fn copy_png_base64(png_base64: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn pin_png_base64(
+async fn pin_png_base64(
     app: AppHandle,
     state: tauri::State<'_, Arc<AppState>>,
     png_base64: String,
 ) -> Result<String, String> {
-    let (rgba, png) = decode_png_data_url(&png_base64)?;
-    let image_id = Uuid::new_v4().to_string();
-    let w = (rgba.width() as f64 / 1.5).clamp(200.0, 1080.0);
-    let h = (rgba.height() as f64 / 1.5).clamp(140.0, 800.0);
+    let state_arc = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let (rgba, png) = decode_png_data_url(&png_base64)?;
+        let image_id = Uuid::new_v4().to_string();
+        let w = (rgba.width() as f64 / 1.5).clamp(200.0, 1080.0);
+        let h = (rgba.height() as f64 / 1.5).clamp(140.0, 800.0);
 
-    {
-        let mut map = state.frames.lock().map_err(|e| e.to_string())?;
-        if map.len() > 16 {
-            map.clear();
+        {
+            let mut map = state_arc.frames.lock().map_err(|e| e.to_string())?;
+            if map.len() > 16 {
+                map.clear();
+            }
+            map.insert(
+                image_id.clone(),
+                CachedImage {
+                    rgba,
+                    bytes: png,
+                    mime: "image/png",
+                    monitor: None,
+                },
+            );
         }
-        map.insert(
-            image_id.clone(),
-            CachedImage {
-                rgba,
-                bytes: png,
-                mime: "image/png",
-                monitor: None,
-            },
-        );
-    }
 
-    let label = format!("pin-{}", &image_id[..8]);
-    let url = format!("index.html?window=pin&imageId={image_id}");
-    WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(url.into()))
-        .title("OnlyTrans Pin")
-        .inner_size(w, h)
-        .decorations(false)
-        .always_on_top(true)
-        .skip_taskbar(true)
-        .build()
-        .map_err(|e| e.to_string())?;
+        let label = format!("pin-{}", &image_id[..8]);
+        let url = format!("index.html?window=pin&imageId={image_id}");
+        WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(url.into()))
+            .title("OnlyTrans Pin")
+            .inner_size(w, h)
+            .decorations(false)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .build()
+            .map_err(|e| e.to_string())?;
 
-    Ok(image_id)
+        Ok(image_id)
+    })
+    .await
+    .map_err(|e| format!("pin task join failed: {e}"))?
 }
 
 #[tauri::command]
@@ -1776,6 +1805,7 @@ pub fn run() {
                     }
                 }
             });
+            eprintln!("[onlytrans] initialized (tray + hotkeys ready)");
             Ok(())
         })
         .on_window_event(|window, event| {
