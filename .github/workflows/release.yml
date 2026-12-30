@@ -58,6 +58,10 @@ jobs:
       - name: Stage release ocr-worker sidecar
         run: node scripts/stage-ocr-worker.mjs --release --target ${{ matrix.target }}
 
+      - name: Download Windows PP-OCRv4 ONNX models
+        if: matrix.platform == 'win-x64'
+        run: node scripts/download-ocr-models.mjs --dir apps/desktop/src-tauri/resources/ocr-models
+
       - name: Build Tauri bundle
         run: pnpm --filter @onlytrans/desktop tauri build --target ${{ matrix.target }}
 
