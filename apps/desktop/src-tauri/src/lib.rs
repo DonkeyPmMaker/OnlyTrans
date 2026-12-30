@@ -219,9 +219,37 @@ fn locate_ocr_worker() -> Option<PathBuf> {
     None
 }
 
+#[cfg(target_os = "windows")]
+fn disable_dwm_transitions(win: &tauri::WebviewWindow) {
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: isize,
+            dw_attribute: u32,
+            pv_attribute: *const std::ffi::c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+    const DWMWA_TRANSITIONS_FORCEDISABLED: u32 = 3;
+    if let Ok(hwnd) = win.hwnd() {
+        let disable: i32 = 1;
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd.0 as isize,
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                (&disable as *const i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn disable_dwm_transitions(_win: &tauri::WebviewWindow) {}
+
 fn spawn_standby_pin(app: &AppHandle, state: &Arc<AppState>) {
     let label = format!("pin-pool-{}", &Uuid::new_v4().to_string()[..8]);
-    if WebviewWindowBuilder::new(app, &label, WebviewUrl::App("index.html?window=pin".into()))
+    if let Ok(win) = WebviewWindowBuilder::new(app, &label, WebviewUrl::App("index.html?window=pin".into()))
         .title("OnlyTrans Pin")
         .inner_size(240.0, 160.0)
         .decorations(false)
@@ -231,8 +259,8 @@ fn spawn_standby_pin(app: &AppHandle, state: &Arc<AppState>) {
         .skip_taskbar(true)
         .visible(false)
         .build()
-        .is_ok()
     {
+        disable_dwm_transitions(&win);
         if let Ok(mut guard) = state.standby_pin.lock() {
             *guard = Some(label);
         }
@@ -241,7 +269,7 @@ fn spawn_standby_pin(app: &AppHandle, state: &Arc<AppState>) {
 
 fn spawn_standby_trans(app: &AppHandle, state: &Arc<AppState>) {
     let label = format!("trans-pool-{}", &Uuid::new_v4().to_string()[..8]);
-    if WebviewWindowBuilder::new(
+    if let Ok(win) = WebviewWindowBuilder::new(
         app,
         &label,
         WebviewUrl::App("index.html?window=translated".into()),
@@ -256,8 +284,8 @@ fn spawn_standby_trans(app: &AppHandle, state: &Arc<AppState>) {
     .skip_taskbar(true)
     .visible(false)
     .build()
-    .is_ok()
     {
+        disable_dwm_transitions(&win);
         if let Ok(mut guard) = state.standby_trans.lock() {
             *guard = Some(label);
         }
@@ -309,6 +337,7 @@ fn prewarm_windows(app: &AppHandle, state: &Arc<AppState>) {
                 .ok()
             };
             if let Some(ov) = ov {
+                disable_dwm_transitions(&ov);
                 #[cfg(target_os = "windows")]
                 {
                     let _ = ov.set_position(tauri::PhysicalPosition::new(mon.x, mon.y));
@@ -322,20 +351,42 @@ fn prewarm_windows(app: &AppHandle, state: &Arc<AppState>) {
             }
         }
     }
+    if let Some(tw) = app.get_webview_window("toast") {
+        disable_dwm_transitions(&tw);
+    }
+    if let Some(sw) = app.get_webview_window("selection") {
+        disable_dwm_transitions(&sw);
+    }
     spawn_standby_pin(app, state);
     spawn_standby_trans(app, state);
 }
 
 fn hide_all_overlays(app: &AppHandle) -> bool {
     let mut hid_any = false;
+    let mut hidden_labels = Vec::new();
     for (label, win) in app.webview_windows() {
         if label == "overlay" || label.starts_with("overlay-") {
             if win.is_visible().unwrap_or(false) {
                 let _ = win.hide();
                 hid_any = true;
             }
-            let _ = win.emit("capture://clear", ());
+            hidden_labels.push(label);
         }
+    }
+    // Defer clearing frontend DOM until after Windows finishes hiding the HWND
+    // so the frozen screenshot never unmounts while the overlay is still on screen!
+    if !hidden_labels.is_empty() {
+        let app_c = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            for lbl in hidden_labels {
+                if let Some(w) = app_c.get_webview_window(&lbl) {
+                    if !w.is_visible().unwrap_or(false) {
+                        let _ = w.emit("capture://clear", ());
+                    }
+                }
+            }
+        });
     }
     hid_any
 }
@@ -440,6 +491,7 @@ pub(crate) fn trigger_capture_with_mode(
         };
 
         if let Some(ov) = overlay {
+            disable_dwm_transitions(&ov);
             #[cfg(target_os = "windows")]
             {
                 let _ = ov.set_position(tauri::PhysicalPosition::new(
@@ -742,6 +794,7 @@ async fn capture_commit(
                     .visible(false)
                     .build()
                     .map_err(|e| e.to_string())?;
+                disable_dwm_transitions(&built);
                 replenish_pin_pool_async(&app, state.inner());
                 (built, false)
             };
@@ -862,6 +915,9 @@ async fn capture_commit(
                         .visible(false)
                         .build()
                         .ok();
+                    if let Some(ref b) = built {
+                        disable_dwm_transitions(b);
+                    }
                     replenish_trans_pool_async(&app, state.inner());
                     built.map(|w| (label, w, false))
                 };

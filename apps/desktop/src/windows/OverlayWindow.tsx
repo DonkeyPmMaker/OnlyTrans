@@ -146,12 +146,7 @@ export function OverlayWindow() {
   })();
 
   const cancelCapture = () => {
-    activeFrameIdRef.current = null;
-    setImageReady(false);
-    setSession(null);
-    setWindows([]);
     setRect(null);
-    setCursor(null);
     setInteraction(null);
     setTool("none");
     setShapes([]);
@@ -531,9 +526,6 @@ export function OverlayWindow() {
         action,
         annotatedPng
       );
-      activeFrameIdRef.current = null;
-      setImageReady(false);
-      setSession(null);
       setRect(null);
     } catch (err) {
       console.error("[onlytrans] captureCommit failed:", err);
