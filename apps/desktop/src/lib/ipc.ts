@@ -71,10 +71,21 @@ export interface ChatMessage {
   content: string;
 }
 
+export interface UpdateCheckResult {
+  current_version: string;
+  latest_version: string;
+  has_update: boolean;
+  release_notes: string;
+  release_url: string;
+  download_url: string | null;
+  asset_name: string | null;
+}
+
 export interface AppSettings {
   target_lang: string;
   engine_mode: string;
   onboarding_done: boolean;
+  last_install_path?: string;
   overlay_font_size: number;
   double_copy_translate: boolean;
   openai_base_url: string;
@@ -159,6 +170,11 @@ export const ipc = {
   openMainView: (view: string) => invoke<void>("open_main_view", { view }),
   triggerSelectionTranslate: () => invoke<void>("trigger_selection_translate_cmd"),
   quitApp: () => invoke<void>("quit_app"),
+  getAppVersion: () => invoke<string>("get_app_version"),
+  checkForUpdates: () => invoke<UpdateCheckResult>("check_for_updates"),
+  downloadAndInstallUpdate: (downloadUrl: string, assetName: string) =>
+    invoke<void>("download_and_install_update", { downloadUrl, assetName }),
+  openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
   copyCachedImage: (imageId: string) =>
     invoke<void>("copy_cached_image", { imageId }),
   saveCachedImage: (imageId: string) =>

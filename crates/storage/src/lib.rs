@@ -34,6 +34,7 @@ pub struct AppSettings {
     pub target_lang: String,
     pub engine_mode: String, // "free" | "openai"
     pub onboarding_done: bool,
+    pub last_install_path: String,
     pub overlay_font_size: u32,
     pub double_copy_translate: bool,
     pub openai_base_url: String,
@@ -51,6 +52,7 @@ impl Default for AppSettings {
             target_lang: "auto".into(),
             engine_mode: "openai".into(),
             onboarding_done: false,
+            last_install_path: String::new(),
             overlay_font_size: 15,
             double_copy_translate: false,
             openai_base_url: "https://api.openai.com/v1".into(),

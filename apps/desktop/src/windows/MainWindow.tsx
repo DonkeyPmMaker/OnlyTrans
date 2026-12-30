@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { AppSettings, ipc } from "../lib/ipc";
+import { AppSettings, ipc, UpdateCheckResult } from "../lib/ipc";
 import logoUrl from "../assets/logo.svg";
 
 function codeToShortcutKey(code: string): string | null {
@@ -143,6 +143,12 @@ export function MainWindow() {
   const [savingAi, setSavingAi] = useState(false);
   const [testingConn, setTestingConn] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [appVersion, setAppVersion] = useState("0.1.0");
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [downloadingUpdate, setDownloadingUpdate] = useState(false);
+  const [downloadPercent, setDownloadPercent] = useState(0);
 
   const [inputText, setInputText] = useState("");
   const [translatedText, setTranslatedText] = useState("");
@@ -169,7 +175,44 @@ export function MainWindow() {
     }
   };
 
+  const handleCheckUpdates = async () => {
+    setCheckingUpdate(true);
+    setUpdateError(null);
+    try {
+      const res = await ipc.checkForUpdates();
+      setUpdateInfo(res);
+      if (!res.has_update) {
+        setNotice(`当前已是最新版本 v${res.current_version}`);
+      }
+    } catch (e) {
+      setUpdateError(String(e));
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    if (!updateInfo) return;
+    if (!updateInfo.download_url) {
+      void ipc.openExternalUrl(updateInfo.release_url);
+      return;
+    }
+    setDownloadingUpdate(true);
+    setDownloadPercent(0);
+    setUpdateError(null);
+    try {
+      await ipc.downloadAndInstallUpdate(
+        updateInfo.download_url,
+        updateInfo.asset_name ?? `OnlyTrans-${updateInfo.latest_version}-setup.exe`
+      );
+    } catch (e) {
+      setDownloadingUpdate(false);
+      setUpdateError(String(e));
+    }
+  };
+
   useEffect(() => {
+    void ipc.getAppVersion().then(setAppVersion).catch(() => {});
     void Promise.all([ipc.getSettings(), ipc.hasApiKey("openai_compat")]).then(([cfg, savedKey]) => {
       setSettings(cfg);
       setHasKey(savedKey);
@@ -179,10 +222,22 @@ export function MainWindow() {
     });
 
     const unlistenNav = listen<string>("main://navigate", (ev) => {
+      if (ev.payload === "updates") {
+        setView("settings");
+        void handleCheckUpdates();
+        return;
+      }
       if (ev.payload === "onboarding" || ev.payload === "text" || ev.payload === "settings") {
         setView(ev.payload);
       }
     });
+
+    const unlistenUpdateProg = listen<{ downloaded: number; total: number; percent: number }>(
+      "update://progress",
+      (ev) => {
+        setDownloadPercent(ev.payload.percent);
+      }
+    );
 
     const unlistenChunk = listen<TranslateChunkEvent>("translate://chunk", (ev) => {
       if (!activeTaskIdRef.current || ev.payload.task_id !== activeTaskIdRef.current) {
@@ -231,6 +286,7 @@ export function MainWindow() {
         void ipc.resumeHotkeys();
       }
       void unlistenNav.then((f) => f());
+      void unlistenUpdateProg.then((f) => f());
       void unlistenChunk.then((f) => f());
       void unlistenSelection.then((f) => f());
     };
@@ -819,6 +875,69 @@ export function MainWindow() {
                 保存设置
               </button>
             </div>
+          </section>
+
+          <section className="panel-card">
+            <div className="update-head">
+              <div>
+                <div className="panel-title">版本与更新</div>
+                <div className="update-sub">当前版本：v{appVersion}</div>
+              </div>
+              <div className="row">
+                <button
+                  className="btn-ghost btn-sm"
+                  disabled={checkingUpdate || downloadingUpdate}
+                  onClick={() => void handleCheckUpdates()}
+                >
+                  {checkingUpdate ? "检查中..." : "检查更新"}
+                </button>
+                {updateInfo?.has_update && (
+                  <button
+                    className="btn-primary btn-sm"
+                    disabled={downloadingUpdate}
+                    onClick={() => void handleInstallUpdate()}
+                  >
+                    {downloadingUpdate
+                      ? `下载中 ${downloadPercent}%`
+                      : updateInfo.download_url
+                      ? `立即更新至 v${updateInfo.latest_version}`
+                      : "前往下载"}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {downloadingUpdate && (
+              <div className="update-prog-track">
+                <div className="update-prog-fill" style={{ width: `${downloadPercent}%` }} />
+              </div>
+            )}
+
+            {updateError && <div className="update-error">{updateError}</div>}
+
+            {updateInfo && (
+              <div className="update-meta">
+                {updateInfo.has_update ? (
+                  <>
+                    <div className="update-meta-row">
+                      <span className="update-badge">发现新版本 v{updateInfo.latest_version}</span>
+                      <button
+                        type="button"
+                        className="onboard-link-btn"
+                        onClick={() => void ipc.openExternalUrl(updateInfo.release_url)}
+                      >
+                        查看完整发布页
+                      </button>
+                    </div>
+                    {updateInfo.release_notes.trim() && (
+                      <div className="update-notes">{updateInfo.release_notes.trim()}</div>
+                    )}
+                  </>
+                ) : (
+                  <div className="update-latest">已是最新版本（v{updateInfo.current_version}）</div>
+                )}
+              </div>
+            )}
           </section>
         </div>
       )}

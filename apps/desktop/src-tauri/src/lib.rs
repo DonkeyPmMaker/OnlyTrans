@@ -1,5 +1,6 @@
 mod hotkeys;
 mod tray;
+mod updater;
 
 use base64::Engine as _;
 use image::RgbaImage;
@@ -1604,8 +1605,72 @@ async fn test_translation_connection(
     Ok(format!("连接成功（{ms}ms）· Hello → {sample}"))
 }
 
+#[tauri::command]
+fn get_app_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+#[tauri::command]
+async fn check_for_updates() -> Result<updater::UpdateCheckResult, String> {
+    updater::check_latest_release().await
+}
+
+#[tauri::command]
+async fn download_and_install_update(
+    app: AppHandle,
+    download_url: String,
+    asset_name: String,
+) -> Result<(), String> {
+    updater::download_and_install(app, download_url, asset_name).await
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    updater::open_external_url(&url)
+}
+
+#[cfg(target_os = "windows")]
+fn acquire_single_instance_guard() -> Option<isize> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateMutexW(
+            lp_mutex_attributes: *const core::ffi::c_void,
+            b_initial_owner: i32,
+            lp_name: *const u16,
+        ) -> isize;
+        fn GetLastError() -> u32;
+    }
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    let name: Vec<u16> = "Local\\OnlyTransSingleInstanceMutex\0"
+        .encode_utf16()
+        .collect();
+    unsafe {
+        let handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        if handle == 0 {
+            return Some(0);
+        }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            return None;
+        }
+        Some(handle)
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn acquire_single_instance_guard() -> Option<isize> {
+    Some(0)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let _instance_guard = match acquire_single_instance_guard() {
+        Some(h) => h,
+        None => {
+            // Another OnlyTrans instance is already running; exit cleanly so hotkeys never conflict.
+            return;
+        }
+    };
+
     let shared_state = Arc::new(AppState::new());
     let protocol_state = shared_state.clone();
     let setup_state = shared_state.clone();
@@ -1622,7 +1687,7 @@ pub fn run() {
                     disable_dwm_transitions(&w);
                 }
             }
-            let (show_onboarding, img_hotkey) = if let Ok(settings) = setup_state.settings.lock() {
+            let (show_onboarding, img_hotkey) = if let Ok(mut settings) = setup_state.settings.lock() {
                 let warnings = hotkeys::register_hotkeys(handle, &settings);
                 for w in warnings {
                     eprintln!("[onlytrans][hotkey] {w}");
@@ -1633,36 +1698,40 @@ pub fn run() {
                     .map(|s| !s.trim().is_empty())
                     .unwrap_or(false);
                 let needs_ai_setup = !has_key && !is_local_endpoint(&settings.openai_base_url);
+                let current_exe = std::env::current_exe()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let is_fresh_install =
+                    !current_exe.is_empty() && settings.last_install_path != current_exe;
+                if is_fresh_install {
+                    settings.last_install_path = current_exe;
+                    let _ = persist_settings(&settings);
+                }
                 (
-                    !settings.onboarding_done || needs_ai_setup,
+                    !settings.onboarding_done || needs_ai_setup || is_fresh_install,
                     settings.hotkey_image_translate.clone(),
                 )
             } else {
-                (false, "Alt+I".to_string())
+                (true, "Alt+I".to_string())
             };
 
-            if show_onboarding {
-                if let Some(splash) = handle.get_webview_window("splash") {
-                    let _ = splash.center();
-                    let _ = splash.show();
-                }
-            }
-
-            // Pre-warm secondary monitor overlays and standby pin/trans windows shortly after startup
+            // Pre-warm secondary monitor overlays and standby pin/trans windows while the splash plays
             // so even the very first shortcut press is instantaneous (<30ms).
             let warm_handle = handle.clone();
             let warm_state = setup_state.clone();
             tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(320)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(280)).await;
                 prewarm_windows(&warm_handle, &warm_state);
 
+                let hold_ms = if show_onboarding { 620 } else { 480 };
+                tokio::time::sleep(std::time::Duration::from_millis(hold_ms)).await;
+                let _ = warm_handle.emit_to("splash", "splash://close", ());
+                tokio::time::sleep(std::time::Duration::from_millis(240)).await;
+                if let Some(splash) = warm_handle.get_webview_window("splash") {
+                    let _ = splash.hide();
+                }
+
                 if show_onboarding {
-                    tokio::time::sleep(std::time::Duration::from_millis(560)).await;
-                    let _ = warm_handle.emit_to("splash", "splash://close", ());
-                    tokio::time::sleep(std::time::Duration::from_millis(220)).await;
-                    if let Some(splash) = warm_handle.get_webview_window("splash") {
-                        let _ = splash.hide();
-                    }
                     tray::open_main_view(&warm_handle, "onboarding");
                 } else {
                     let mon = list_monitors().ok().and_then(|mut list| {
@@ -1684,6 +1753,27 @@ pub fn run() {
                         None,
                         None,
                     );
+                }
+
+                // Silent background update check 4.5s after launch
+                tokio::time::sleep(std::time::Duration::from_millis(4500)).await;
+                if let Ok(res) = updater::check_latest_release().await {
+                    if res.has_update {
+                        let mon = list_monitors().ok().and_then(|mut list| {
+                            list.iter()
+                                .position(|m| m.is_primary)
+                                .map(|i| list.remove(i))
+                                .or_else(|| list.into_iter().next())
+                        });
+                        show_top_toast(
+                            &warm_handle,
+                            mon.as_ref(),
+                            "info",
+                            format!("发现新版本 v{}，支持一键更新", res.latest_version),
+                            Some("去更新"),
+                            Some("updates"),
+                        );
+                    }
                 }
             });
             Ok(())
@@ -1746,6 +1836,10 @@ pub fn run() {
             open_main_view,
             trigger_selection_translate_cmd,
             quit_app,
+            get_app_version,
+            check_for_updates,
+            download_and_install_update,
+            open_external_url,
             copy_cached_image,
             save_cached_image,
         ])

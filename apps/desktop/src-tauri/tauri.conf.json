@@ -71,7 +71,7 @@
         "title": "OnlyTrans Menu",
         "url": "index.html?window=tray",
         "width": 324,
-        "height": 420,
+        "height": 456,
         "resizable": false,
         "decorations": false,
         "transparent": true,
@@ -104,7 +104,10 @@
     "active": true,
     "targets": "all",
     "icon": [
-      "icons/icon.png",
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
       "icons/icon.ico"
     ],
     "windows": {

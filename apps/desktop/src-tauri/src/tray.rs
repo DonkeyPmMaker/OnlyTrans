@@ -37,7 +37,7 @@ pub(crate) fn toggle_tray_popover(app: &AppHandle, click_x: f64, click_y: f64) {
             .map(|m| if m.scale_factor > 0.0 { m.scale_factor as f64 } else { 1.0 })
             .unwrap_or(1.0);
         let pop_w = (324.0 * scale).round() as i32;
-        let pop_h = (420.0 * scale).round() as i32;
+        let pop_h = (456.0 * scale).round() as i32;
         let taskbar_margin = (48.0 * scale).round() as i32;
         let edge_pad = (6.0 * scale).round() as i32;
 
