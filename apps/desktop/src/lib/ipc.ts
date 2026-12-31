@@ -21,6 +21,17 @@ export interface WindowInfo {
   height: number;
 }
 
+export interface LiveTextBlock {
+  text: string;
+  bbox: BBox;
+}
+
+export interface LiveTextResult {
+  img_width: number;
+  img_height: number;
+  blocks: LiveTextBlock[];
+}
+
 export interface CaptureSessionPayload {
   frame_id: string;
   mode: string;
@@ -85,6 +96,7 @@ export interface AppSettings {
   target_lang: string;
   engine_mode: string;
   onboarding_done: boolean;
+  auto_start?: boolean;
   last_install_path?: string;
   last_save_dir?: string;
   overlay_font_size: number;
@@ -159,6 +171,26 @@ export const ipc = {
       defaultName,
       closeOverlay,
     }),
+  scrollCaptureStart: (
+    frameId: string,
+    rect: { x: number; y: number; width: number; height: number },
+    direction: "vertical" | "horizontal"
+  ) => invoke<void>("scroll_capture_start", { frameId, rect, direction }),
+  scrollCaptureSetDirection: (direction: "vertical" | "horizontal") =>
+    invoke<void>("scroll_capture_set_direction", { direction }),
+  scrollCaptureToggleAuto: (enabled: boolean) =>
+    invoke<void>("scroll_capture_toggle_auto", { enabled }),
+  scrollCaptureFinish: (action: "copy" | "pin" | "save") =>
+    invoke<void>("scroll_capture_finish", { action }),
+  scrollCaptureCancel: () => invoke<void>("scroll_capture_cancel"),
+  ocrCachedImage: (imageId: string) =>
+    invoke<LiveTextResult>("ocr_cached_image", { imageId }),
+  ocrFrameRect: (
+    frameId: string,
+    rect: { x: number; y: number; width: number; height: number }
+  ) => invoke<LiveTextResult>("ocr_frame_rect", { frameId, rect }),
+  openSelectionWithText: (text: string) =>
+    invoke<void>("open_selection_with_text", { text }),
   testTranslationConnection: (
     baseUrl: string,
     model: string,
