@@ -111,7 +111,7 @@ export function captureFrameUrl(frameId: string): string {
 }
 
 export const ipc = {
-  captureStart: (mode?: "area" | "pin" | "image_translate" | "ocr") =>
+  captureStart: (mode?: "area" | "pin" | "image_translate" | "ocr" | "selection_ocr") =>
     invoke<CaptureSessionPayload>("capture_start", { mode }),
   captureCancel: () => invoke<void>("capture_cancel"),
   getCaptureSession: (frameId: string) =>
@@ -119,7 +119,7 @@ export const ipc = {
   captureCommit: (
     frameId: string,
     rect: { x: number; y: number; width: number; height: number },
-    action: "copy" | "save" | "pin" | "ocr" | "translate" | "image_translate",
+    action: "copy" | "save" | "pin" | "ocr" | "translate" | "image_translate" | "selection_ocr",
     annotatedPngBase64?: string
   ) =>
     invoke<CommitResponse>("capture_commit", {

@@ -348,6 +348,8 @@ export function OverlayWindow() {
         const defaultAction =
           session?.mode === "image_translate"
             ? "image_translate"
+            : session?.mode === "selection_ocr"
+            ? "selection_ocr"
             : session?.mode === "ocr"
             ? "ocr"
             : session?.mode === "pin"
@@ -904,7 +906,10 @@ export function OverlayWindow() {
           finalRect &&
           finalRect.w > 12 &&
           finalRect.h > 12 &&
-          (session.mode === "image_translate" || session.mode === "ocr" || session.mode === "pin")
+          (session.mode === "image_translate" ||
+            session.mode === "ocr" ||
+            session.mode === "pin" ||
+            session.mode === "selection_ocr")
         ) {
           void commit(session.mode, finalRect);
         }
@@ -913,7 +918,7 @@ export function OverlayWindow() {
   };
 
   const commit = async (
-    action: "copy" | "save" | "pin" | "ocr" | "translate" | "image_translate",
+    action: "copy" | "save" | "pin" | "ocr" | "translate" | "image_translate" | "selection_ocr",
     targetRect?: LogicalRect
   ) => {
     const activeRect = targetRect ?? rect;
@@ -1063,6 +1068,8 @@ export function OverlayWindow() {
             <span>
               {session.mode === "image_translate"
                 ? "拖动框选或单击窗口即可翻译 · 右键 / Esc 取消"
+                : session.mode === "selection_ocr"
+                ? "未直接读到选中文字 · 框选一下立即划词翻译 · 右键 / Esc 取消"
                 : session.mode === "pin"
                 ? "拖动框选或单击窗口即可贴图（松手即贴） · 右键 / Esc 取消"
                 : session.mode === "ocr"

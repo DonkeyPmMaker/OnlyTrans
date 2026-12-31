@@ -598,6 +598,67 @@ pub(crate) fn trigger_capture_with_mode(
     first_payload.ok_or_else(|| "failed to capture any monitor".to_string())
 }
 
+fn open_selection_card(
+    app: &AppHandle,
+    mon: Option<&MonitorInfo>,
+    cursor_pos: Option<(i32, i32)>,
+    selected: String,
+    target_lang: String,
+) {
+    if let Some(sel_win) = app.get_webview_window("selection") {
+        let card_w_logical = 400.0;
+        let card_h_logical = 260.0;
+        if let Some(m) = mon {
+            let scale = if m.scale_factor > 0.0 {
+                m.scale_factor as f64
+            } else {
+                1.0
+            };
+            #[cfg(target_os = "windows")]
+            {
+                let phys_w = (card_w_logical * scale).round() as i32;
+                let phys_h = (card_h_logical * scale).round() as i32;
+                let taskbar_margin = (56.0 * scale).round() as i32;
+                let (cx, cy) = cursor_pos.unwrap_or((
+                    m.x + (m.width as i32) / 2,
+                    m.y + (m.height as i32) / 2,
+                ));
+                let desired_x = cx + (14.0 * scale).round() as i32;
+                let desired_y = cy + (18.0 * scale).round() as i32;
+                let max_x = (m.x + m.width as i32 - phys_w - 12).max(m.x + 8);
+                let max_y = (m.y + m.height as i32 - phys_h - taskbar_margin).max(m.y + 8);
+                let final_x = desired_x.clamp(m.x + 8, max_x);
+                let final_y = desired_y.clamp(m.y + 8, max_y);
+                let _ = sel_win.set_position(tauri::PhysicalPosition::new(final_x, final_y));
+                let _ = sel_win.set_size(tauri::PhysicalSize::new(phys_w as u32, phys_h as u32));
+                let _ = sel_win.set_position(tauri::PhysicalPosition::new(final_x, final_y));
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let (cx, cy) = cursor_pos.unwrap_or((
+                    m.x + (m.width as i32) / 2,
+                    m.y + (m.height as i32) / 2,
+                ));
+                let pos_x = ((cx as f64) / scale + 14.0)
+                    .clamp(m.x as f64 + 8.0, (m.x as f64 + m.width as f64 - card_w_logical - 12.0).max(8.0));
+                let pos_y = ((cy as f64) / scale + 18.0)
+                    .clamp(m.y as f64 + 8.0, (m.y as f64 + m.height as f64 - card_h_logical - 56.0).max(8.0));
+                let _ = sel_win.set_position(tauri::LogicalPosition::new(pos_x, pos_y));
+            }
+        }
+        let _ = app.emit_to(
+            "selection",
+            "selection://open",
+            SelectionOpenPayload {
+                text: selected,
+                target_lang,
+            },
+        );
+        let _ = sel_win.show();
+        let _ = sel_win.set_focus();
+    }
+}
+
 pub(crate) fn trigger_selection_translate(app: &AppHandle) {
     let app_clone = app.clone();
     let cursor_pos = app
@@ -607,21 +668,6 @@ pub(crate) fn trigger_selection_translate(app: &AppHandle) {
 
     std::thread::spawn(move || {
         let mon = monitor_at_point(cursor_pos).ok();
-        let selected = match get_selected_text() {
-            Ok(res) if !res.text.trim().is_empty() => res.text.trim().to_string(),
-            _ => {
-                show_top_toast(
-                    &app_clone,
-                    mon.as_ref(),
-                    "info",
-                    "未检测到选中文字（请先划选文本再按划词快捷键）",
-                    None,
-                    None,
-                );
-                return;
-            }
-        };
-
         let state = app_clone.state::<Arc<AppState>>();
         let settings = state
             .settings
@@ -641,56 +687,20 @@ pub(crate) fn trigger_selection_translate(app: &AppHandle) {
             return;
         }
 
-        if let Some(sel_win) = app_clone.get_webview_window("selection") {
-            let card_w_logical = 400.0;
-            let card_h_logical = 260.0;
-            if let Some(m) = &mon {
-                let scale = if m.scale_factor > 0.0 {
-                    m.scale_factor as f64
-                } else {
-                    1.0
-                };
-                #[cfg(target_os = "windows")]
-                {
-                    let phys_w = (card_w_logical * scale).round() as i32;
-                    let phys_h = (card_h_logical * scale).round() as i32;
-                    let taskbar_margin = (56.0 * scale).round() as i32;
-                    let (cx, cy) = cursor_pos.unwrap_or((
-                        m.x + (m.width as i32) / 2,
-                        m.y + (m.height as i32) / 2,
-                    ));
-                    let desired_x = cx + (14.0 * scale).round() as i32;
-                    let desired_y = cy + (18.0 * scale).round() as i32;
-                    let max_x = (m.x + m.width as i32 - phys_w - 12).max(m.x + 8);
-                    let max_y = (m.y + m.height as i32 - phys_h - taskbar_margin).max(m.y + 8);
-                    let final_x = desired_x.clamp(m.x + 8, max_x);
-                    let final_y = desired_y.clamp(m.y + 8, max_y);
-                    // Move to target monitor FIRST so Windows applies target monitor DPI, then set size
-                    let _ = sel_win.set_position(tauri::PhysicalPosition::new(final_x, final_y));
-                    let _ = sel_win.set_size(tauri::PhysicalSize::new(phys_w as u32, phys_h as u32));
-                }
-                #[cfg(not(target_os = "windows"))]
-                {
-                    let (cx, cy) = cursor_pos.unwrap_or((
-                        m.x + (m.width as i32) / 2,
-                        m.y + (m.height as i32) / 2,
-                    ));
-                    let pos_x = ((cx as f64) / scale + 14.0)
-                        .clamp(m.x as f64 + 8.0, (m.x as f64 + m.width as f64 - card_w_logical - 12.0).max(8.0));
-                    let pos_y = ((cy as f64) / scale + 18.0)
-                        .clamp(m.y as f64 + 8.0, (m.y as f64 + m.height as f64 - card_h_logical - 56.0).max(8.0));
-                    let _ = sel_win.set_position(tauri::LogicalPosition::new(pos_x, pos_y));
-                }
+        // Tier 1 (Windows UIA) -> Tier 2 (Hardened Ctrl+C) -> Tier 3 (Seamless OCR selection box!)
+        match get_selected_text() {
+            Ok(res) if !res.text.trim().is_empty() => {
+                open_selection_card(
+                    &app_clone,
+                    mon.as_ref(),
+                    cursor_pos,
+                    res.text.trim().to_string(),
+                    settings.target_lang,
+                );
             }
-            let _ = sel_win.emit(
-                "selection://open",
-                SelectionOpenPayload {
-                    text: selected,
-                    target_lang: settings.target_lang,
-                },
-            );
-            let _ = sel_win.show();
-            let _ = sel_win.set_focus();
+            _ => {
+                let _ = trigger_capture_with_mode(&app_clone, "selection_ocr");
+            }
         }
     });
 }
@@ -912,7 +922,7 @@ async fn capture_commit(
                 note: Some("已创建置顶贴图".into()),
             })
         }
-        "ocr" | "translate" | "image_translate" => {
+        "ocr" | "translate" | "image_translate" | "selection_ocr" => {
             let settings = state.settings.lock().map_err(|e| e.to_string())?.clone();
             let api_key = get_secret("openai_compat").ok().flatten().unwrap_or_default();
 
@@ -1163,6 +1173,43 @@ async fn capture_commit(
                     note: Some("OCR 识别完成并已复制到剪贴板".into()),
                 };
                 let _ = app.emit("capture://result", &resp);
+                return Ok(resp);
+            }
+
+            if req.action == "selection_ocr" {
+                let text = ocr_result.full_text.trim().to_string();
+                if text.is_empty() {
+                    show_top_toast(
+                        &app,
+                        source_monitor.as_ref(),
+                        "warn",
+                        "未在选区内识别到文字",
+                        None,
+                        None,
+                    );
+                } else {
+                    let anchor = source_monitor.as_ref().map(|m| {
+                        (
+                            m.x.saturating_add(req.rect.x as i32),
+                            m.y.saturating_add(req.rect.y.saturating_add(req.rect.height) as i32),
+                        )
+                    });
+                    open_selection_card(
+                        &app,
+                        source_monitor.as_ref(),
+                        anchor,
+                        text.clone(),
+                        settings.target_lang.clone(),
+                    );
+                }
+                let resp = CommitResponse {
+                    image_id,
+                    action: req.action,
+                    ocr_text: Some(text),
+                    qr_codes,
+                    translated_blocks: Vec::new(),
+                    note: None,
+                };
                 return Ok(resp);
             }
 
@@ -1628,7 +1675,40 @@ fn pick_save_png_path(initial_dir: &str, default_filename: &str) -> Option<PathB
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+fn pick_save_png_path(initial_dir: &str, default_filename: &str) -> Option<PathBuf> {
+    let dir = if !initial_dir.trim().is_empty() && PathBuf::from(initial_dir).is_dir() {
+        PathBuf::from(initial_dir)
+    } else {
+        dirs::picture_dir()
+            .or_else(dirs::desktop_dir)
+            .unwrap_or_else(std::env::temp_dir)
+    };
+    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let script = format!(
+        "POSIX path of (choose file name with prompt \"保存截图\" default name \"{}\" default location POSIX file \"{}\")",
+        esc(default_filename),
+        esc(&dir.to_string_lossy())
+    );
+    let output = std::process::Command::new("osascript")
+        .args(["-e", &script])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if raw.is_empty() {
+        return None;
+    }
+    let mut path = PathBuf::from(raw);
+    if path.extension().is_none() {
+        path.set_extension("png");
+    }
+    Some(path)
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn pick_save_png_path(initial_dir: &str, default_filename: &str) -> Option<PathBuf> {
     let dir = if !initial_dir.trim().is_empty() {
         PathBuf::from(initial_dir)
